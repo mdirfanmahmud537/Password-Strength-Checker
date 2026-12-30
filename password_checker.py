@@ -25,6 +25,7 @@ from __future__ import annotations
 import getpass
 import math
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 # A small SAMPLE list of very common passwords. Real breach lists contain
@@ -59,10 +60,11 @@ COMMON_WORDS = {
 # Character sets used for the entropy estimate. "Pool size" means: how many
 # different characters could appear at each position?
 POOL_SIZES = {
-    "lowercase": 26,   # a-z
-    "uppercase": 26,   # A-Z
-    "digits": 10,      # 0-9
-    "symbols": 32,     # punctuation and friends
+    "lowercase": 26,   # a-z and other lowercase letters
+    "uppercase": 26,   # A-Z and other uppercase letters
+    "digits": 10,      # 0-9 and other decimal digits
+    "symbols": 32,     # punctuation and friends (not spaces)
+    "other_letters": 50,  # letters without case, e.g. Bengali letters
 }
 
 
@@ -78,26 +80,117 @@ class Result:
     suggestions: list[str] = field(default_factory=list)
 
 
+def _chars(password: str) -> list[str]:
+    """Characters as Unicode code points (matches [...pw] in JavaScript)."""
+    return list(unicodedata.normalize("NFC", password))
+
+
+def _category(char: str) -> str:
+    return unicodedata.category(char)
+
+
 def _has_repeated_chars(password: str) -> bool:
     """True if the same character repeats 3+ times in a row, e.g. 'aaa'."""
-    return re.search(r"(.)\1\1", password) is not None
+    chars = _chars(password)
+    return any(chars[i] == chars[i + 1] == chars[i + 2]
+               for i in range(len(chars) - 2))
+
+
+def _repeated_block(password: str) -> tuple[int, int] | None:
+    """
+    Detect a block repeated to build most of the password, e.g.
+    'Abc123Abc123Abc123!' or 'aaaaaaaaaaaaaaaaaaaa'.
+    Returns (block_length, repeat_count) or None.
+    """
+    chars = _chars(password)
+    n = len(chars)
+    for block_len in range(1, n // 3 + 1):
+        block = chars[:block_len]
+        repeats = 0
+        pos = 0
+        while chars[pos:pos + block_len] == block:
+            repeats += 1
+            pos += block_len
+        # The repeated part must cover at least 3 blocks and most of
+        # the password; a short accidental repeat is not a pattern.
+        if repeats >= 3 and pos >= max(6, int(n * 0.75)):
+            return block_len, repeats
+    return None
 
 
 def _has_sequence(password: str) -> bool:
-    """True if there is a run like 'abc', 'xyz', '123' or '321' (3+ long)."""
-    lowered = password.lower()
-    sequences = "abcdefghijklmnopqrstuvwxyz0123456789"
-    for i in range(len(lowered) - 2):
-        chunk = lowered[i:i + 3]
-        if chunk in sequences or chunk in sequences[::-1]:
+    """
+    True for runs like 'abc', 'xyz', '123', '321' or keyboard walks
+    like 'qwerty' / 'asdf' (3+ long). Alphabet and digits are checked
+    separately so 'yz0' is NOT falsely called a sequence.
+    """
+    lowered = unicodedata.normalize("NFC", password).lower()
+    rows = [
+        "abcdefghijklmnopqrstuvwxyz",
+        "0123456789",
+        "1234567890",
+        "qwertyuiop",
+        "asdfghjkl",
+        "zxcvbnm",
+    ]
+    chars = list(lowered)
+    for i in range(len(chars) - 2):
+        chunk = "".join(chars[i:i + 3])
+        if any(chunk in row or chunk in row[::-1] for row in rows):
             return True
     return False
 
 
 def _contains_common_word(password: str) -> bool:
-    """True if a common dictionary-ish word appears inside the password."""
-    lowered = password.lower()
-    return any(word in lowered for word in COMMON_WORDS)
+    """
+    True if a common dictionary-ish word appears as a recognisable part
+    of the password. A word buried inside a longer word does not count:
+    'love' inside 'gloves' and 'lion' inside 'million' are not flagged,
+    but 'Summer2024!' is.
+    """
+    lowered = unicodedata.normalize("NFC", password).lower()
+    for word in COMMON_WORDS:
+        for match in re.finditer(re.escape(word), lowered):
+            before = lowered[match.start() - 1] if match.start() else ""
+            after = lowered[match.end()] if match.end() < len(lowered) else ""
+            before_is_letter = before.isalpha()
+            after_is_letter = after.isalpha()
+            if len(word) <= 4:
+                # Short words must stand alone (not touch other letters).
+                if not before_is_letter and not after_is_letter:
+                    return True
+            elif not (before_is_letter and after_is_letter):
+                return True
+    return False
+
+
+_LEET = str.maketrans({"@": "a", "4": "a", "0": "o", "1": "i", "3": "e",
+                       "5": "s", "7": "t", "$": "s", "!": "i"})
+
+
+def _is_common_variant(password: str) -> bool:
+    """
+    True for predictable variants of common passwords, e.g.
+    'Password1!', 'P@ssw0rd', 'qwerty123!' or 'letmein2024'.
+    Attackers try these mutations automatically.
+    """
+    lowered = unicodedata.normalize("NFC", password).lower()
+    if lowered in COMMON_PASSWORDS:
+        return True
+    # Undo simple leet substitutions, keep letters only, then drop a
+    # trailing year/number the way 'password2024' is built.
+    decoded = lowered.translate(_LEET)
+    letters = re.sub(r"[^a-z]", "", decoded)
+    # 'Password1!' -> strip trailing symbols/digits -> 'password'
+    trimmed = re.sub(r"[^a-z]+$", "", lowered)
+    trimmed = re.sub(r"\d+$", "", trimmed)
+    candidates = {letters, trimmed, re.sub(r"[^a-z]", "", trimmed.translate(_LEET))}
+    return bool(candidates & COMMON_PASSWORDS)
+
+
+def _has_year(password: str) -> bool:
+    """True if a year like 1999 or 2024 appears (often a birth year)."""
+    return re.search(r"(?:19|20)\d\d", password) is not None
 
 
 def estimate_entropy_bits(password: str, checks: dict[str, bool]) -> float:
@@ -108,13 +201,25 @@ def estimate_entropy_bits(password: str, checks: dict[str, bool]) -> float:
     a password of length L has N^L combinations, which is L * log2(N) bits.
     This assumes random choice, so for human-made passwords it is an
     optimistic upper bound — that is why we also apply penalties.
+    A password built by repeating one block ('abcabcabc...') does not
+    get credit for every copy: only the block itself is unpredictable.
     """
     pool = sum(
         size for name, size in POOL_SIZES.items() if checks.get(f"has_{name}")
     )
-    if pool == 0 or not password:
+    chars = _chars(password)
+    if pool == 0 or not chars:
         return 0.0
-    return round(len(password) * math.log2(pool), 1)
+    block = _repeated_block(password)
+    if block:
+        block_len, repeats = block
+        rest = len(chars) - block_len * repeats
+        bits = (block_len + max(rest, 0)) * math.log2(pool) + math.log2(repeats)
+    else:
+        bits = len(chars) * math.log2(pool)
+    # Round half up, matching JavaScript Math.round (Python round() is
+    # banker's rounding and could disagree by 0.1 bit).
+    return math.floor(bits * 10 + 0.5) / 10
 
 
 def estimate_crack_time(entropy_bits: float) -> str:
@@ -123,21 +228,25 @@ def estimate_crack_time(entropy_bits: float) -> str:
 
     Assumes an attacker can try about 10 billion (10^10) guesses per second
     offline against a fast hash — a deliberately pessimistic, educational
-    assumption. Real times depend heavily on how the password was hashed
-    (bcrypt/argon2 are far slower to attack). Treat this as a category,
-    not a promise.
+    assumption. The categories follow from that maths: 40 bits is about
+    2^40 / 10^10 = ~2 minutes of guessing, 60 bits about 3-4 years,
+    80 bits millions of years. Real times depend heavily on how the
+    password was hashed (bcrypt/argon2 are far slower to attack).
+    Treat this as a category, not a promise.
     """
     if entropy_bits < 28:
+        return "instantly to seconds (rough estimate)"
+    if entropy_bits < 40:
         return "seconds to minutes (rough estimate)"
-    if entropy_bits < 36:
-        return "minutes to hours (rough estimate)"
     if entropy_bits < 50:
-        return "days to months (rough estimate)"
-    if entropy_bits < 65:
-        return "years (rough estimate)"
+        return "minutes to days (rough estimate)"
+    if entropy_bits < 60:
+        return "days to years (rough estimate)"
+    if entropy_bits < 70:
+        return "years to centuries (rough estimate)"
     if entropy_bits < 80:
-        return "decades or more (rough estimate)"
-    return "centuries or more (rough estimate)"
+        return "centuries to millennia (rough estimate)"
+    return "millions of years or more (rough estimate)"
 
 
 def label_for_score(score: int) -> str:
@@ -158,34 +267,58 @@ def check_password(password: str) -> Result:
     Score a password from 0 to 100.
 
     Points come from length and character variety; points are taken away
-    for common passwords, dictionary words, repeats and sequences.
-    The password itself is only inspected in memory — never stored.
+    for common passwords (and their predictable variants), dictionary
+    words, repeats, repeated blocks, sequences/keyboard walks and years.
+    Short passwords are capped no matter how varied they are: a 4-character
+    password is Weak even with every character type. The password itself
+    is only inspected in memory — never stored.
     """
+    if not isinstance(password, str):
+        raise TypeError("password must be a string")
+    password = unicodedata.normalize("NFC", password)
+    chars = list(password)
+    length = len(chars)
+
+    def is_symbol(char: str) -> bool:
+        # Punctuation/emoji count; spaces and combining marks (like the
+        # vowel signs in Bengali words) do not.
+        return (
+            not char.isspace()
+            and _category(char)[0] not in "LNM"
+        )
+
     checks = {
-        "has_lowercase": any(c.islower() for c in password),
-        "has_uppercase": any(c.isupper() for c in password),
-        "has_digits": any(c.isdigit() for c in password),
-        "has_symbols": any(not c.isalnum() for c in password),
-        "length_at_least_8": len(password) >= 8,
-        "length_at_least_12": len(password) >= 12,
-        "length_at_least_16": len(password) >= 16,
+        "has_lowercase": any(_category(c) == "Ll" for c in chars),
+        "has_uppercase": any(_category(c) == "Lu" for c in chars),
+        "has_digits": any(_category(c) == "Nd" for c in chars),
+        "has_symbols": any(is_symbol(c) for c in chars),
+        "has_other_letters": any(
+            _category(c).startswith("L") and _category(c) not in ("Ll", "Lu")
+            for c in chars
+        ),
+        "length_at_least_8": length >= 8,
+        "length_at_least_12": length >= 12,
+        "length_at_least_16": length >= 16,
     }
     is_common = password.lower() in COMMON_PASSWORDS
+    is_variant = _is_common_variant(password)
     has_repeat = _has_repeated_chars(password)
+    has_block = _repeated_block(password) is not None
     has_sequence = _has_sequence(password)
     has_word = _contains_common_word(password)
+    has_year = _has_year(password)
+    whitespace_only = length > 0 and password.strip() == ""
 
     suggestions: list[str] = []
     score = 0
 
     # --- Length: the single biggest factor -------------------------------
-    # Up to 40 points: 2 points per character, capped at 20 characters.
-    score += min(len(password), 20) * 2
-    if len(password) < 8:
+    score += min(length, 20) * 2
+    if length < 8:
         suggestions.append("Make it at least 8 characters long (12+ is better).")
-    elif len(password) < 12:
+    elif length < 12:
         suggestions.append("Aim for 12 or more characters — length helps a lot.")
-    elif len(password) < 16:
+    elif length < 16:
         suggestions.append("16+ characters would make it even stronger.")
 
     # --- Character variety: up to 40 points (10 per type) -----------------
@@ -203,11 +336,17 @@ def check_password(password: str) -> Result:
 
     # --- Penalties for predictable patterns --------------------------------
     if is_common:
-        # A known common password is weak no matter what else it contains.
         score = min(score, 5)
         suggestions.append(
             "This is a very common password — attackers try it first. "
             "Choose something unique."
+        )
+    elif is_variant:
+        score = min(score, 20)
+        suggestions.append(
+            "This is a predictable variant of a common password "
+            "(like 'Password1!') — attackers try these mutations "
+            "automatically. Choose something unrelated."
         )
     if has_word:
         score -= 15
@@ -215,25 +354,54 @@ def check_password(password: str) -> Result:
             "It contains a common dictionary word. Combine several unrelated "
             "words or add random characters."
         )
-    if has_repeat:
+    if has_block:
+        score -= 20
+        suggestions.append(
+            "It is built by repeating the same block — repeating a short "
+            "pattern does not make a password long. Use unrelated characters."
+        )
+    elif has_repeat:
         score -= 10
         suggestions.append("Avoid repeating the same character (like 'aaa').")
     if has_sequence:
         score -= 10
-        suggestions.append("Avoid sequences like 'abc' or '123'.")
+        suggestions.append(
+            "Avoid sequences and keyboard walks like 'abc', '123' or 'qwerty'."
+        )
+    if has_year:
+        score -= 5
+        suggestions.append(
+            "Avoid years and dates — they are easy to guess or find."
+        )
+    if whitespace_only:
+        suggestions.append("Spaces alone are not a password — add real characters.")
 
     # Bonus: no predictable patterns at all (and not tiny) earns 20 points.
-    # Without this, length (40) + variety (40) could never reach 100.
+    variety_count = sum(checks[k] for k in variety_tips)
     if (
-        len(password) >= 8
-        and not is_common
+        length >= 8
+        and (length >= 12 or variety_count >= 3)
+        and not is_variant
         and not has_word
         and not has_repeat
+        and not has_block
         and not has_sequence
+        and not has_year
+        and not whitespace_only
     ):
         score += 20
 
-    # Keep the score inside 0-100.
+    # Length caps: variety cannot rescue a short password.
+    if length < 8:
+        score = min(score, 24)
+    elif length < 12:
+        score = min(score, 64)
+    if whitespace_only:
+        score = min(score, 5)
+    if has_block:
+        # Repeating one block is predictable however long it gets.
+        score = min(score, 24)
+
     score = max(0, min(100, score))
 
     if not suggestions:
@@ -242,11 +410,13 @@ def check_password(password: str) -> Result:
         )
 
     entropy = estimate_entropy_bits(password, checks)
-    # A common password is tried first by attackers, so its formula entropy
-    # would be misleading — report the honest category instead.
+    if is_variant:
+        # Formula entropy would mislead: attackers try common passwords
+        # and their mutations first, so report a low effective entropy.
+        entropy = min(entropy, 15.0)
     crack_time = (
         "instantly — attackers try it first (rough estimate)"
-        if is_common
+        if is_variant
         else estimate_crack_time(entropy)
     )
     return Result(
@@ -295,7 +465,11 @@ def main() -> None:
     print()
     # getpass hides the typing, so nobody can read it over your shoulder
     # and it does not end up in your terminal scrollback.
-    password = getpass.getpass("Enter a password to check: ")
+    try:
+        password = getpass.getpass("Enter a password to check: ")
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled. Nothing was checked or stored.")
+        return
     if not password:
         print("No password entered. Nothing to check.")
         return
