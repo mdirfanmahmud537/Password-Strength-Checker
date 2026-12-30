@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Password Strength Checker</title>
+<!--
+  Password Strength Checker (beginner-friendly, single file)
+
+  Privacy by design:
+  - Everything runs locally in your browser. There are no network calls.
+  - The password is never stored, never logged, and never sent anywhere.
+  - You can disconnect from the internet and this page still works.
+
+  The scoring logic mirrors password_checker.py so both versions agree.
+-->
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --text: #f1f5f9; --muted: #94a3b8;
+    --accent: #38bdf8; --weak: #ef4444; --fair: #f97316; --good: #eab308;
+    --strong: #22c55e; --very-strong: #10b981;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center;
+    justify-content: center; padding: 1rem;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text);
+  }
+  .card {
+    width: 100%; max-width: 480px; background: var(--card);
+    border-radius: 16px; padding: 2rem; box-shadow: 0 20px 50px rgba(0,0,0,.4);
+  }
+  h1 { margin: 0 0 .5rem; font-size: 1.5rem; }
+  .privacy { color: var(--muted); font-size: .9rem; line-height: 1.5; }
+  .privacy strong { color: var(--accent); }
+  label { display: block; margin: 1.25rem 0 .5rem; font-weight: 600; }
+  .input-row { display: flex; gap: .5rem; }
+  input[type="password"], input[type="text"] {
+    flex: 1; padding: .75rem 1rem; font-size: 1rem; border-radius: 10px;
+    border: 2px solid #334155; background: #0f172a; color: var(--text);
+  }
+  input:focus { outline: none; border-color: var(--accent); }
+  button {
+    padding: .75rem 1rem; border: none; border-radius: 10px; cursor: pointer;
+    background: #334155; color: var(--text); font-size: .9rem;
+  }
+  button:hover { background: #475569; }
+  .meter {
+    height: 12px; border-radius: 999px; background: #334155;
+    margin: 1.25rem 0 .5rem; overflow: hidden;
+  }
+  .meter-fill {
+    height: 100%; width: 0%; border-radius: 999px;
+    transition: width .3s ease, background .3s ease;
+  }
+  .score-line { display: flex; justify-content: space-between; font-weight: 600; }
+  .meta { color: var(--muted); font-size: .9rem; margin-top: .25rem; }
+  ul { padding-left: 1.2rem; line-height: 1.6; }
+  .checks { list-style: none; padding: 0; }
+  .checks li::before { content: "✗ "; color: var(--weak); font-weight: 700; }
+  .checks li.ok::before { content: "✓ "; color: var(--strong); }
+  h2 { font-size: 1rem; margin: 1.25rem 0 .5rem; }
+  footer { color: var(--muted); font-size: .8rem; margin-top: 1.5rem; line-height: 1.5; }
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>🔐 Password Strength Checker</h1>
+  <p class="privacy">
+    <strong>Private by design:</strong> your password never leaves this
+    device. It is not stored, not logged, and not sent anywhere —
+    this page makes no network calls at all.
+  </p>
+
+  <label for="password">Type a password to check</label>
+  <div class="input-row">
+    <input type="password" id="password" autocomplete="off"
+           placeholder="e.g. try a fake one first">
+    <button type="button" id="toggle">Show</button>
+  </div>
+
+  <div class="meter"><div class="meter-fill" id="meterFill"></div></div>
+  <div class="score-line">
+    <span id="label">Start typing…</span>
+    <span id="score"></span>
+  </div>
+  <p class="meta" id="meta"></p>
+
+  <h2>Checks</h2>
+  <ul class="checks" id="checks"></ul>
+
+  <h2>Suggestions</h2>
+  <ul id="suggestions"></ul>
+
+  <footer>
+    Educational estimate only — not a guarantee. Use a unique password for
+    every account and turn on two-factor authentication (2FA).
+  </footer>
+</main>
+
+<script>
+"use strict";
+
+/* ---- Same sample lists as password_checker.py (small samples on purpose) ---- */
+const COMMON_PASSWORDS = new Set([
+  "password","password123","123456","123456789","12345678","12345","123123",
+  "111111","qwerty","abc123","football","monkey","dragon","master","sunshine",
+  "princess","welcome","shadow","superman","michael","ninja","mustang",
+  "charlie","aa123456","donald","freedom","whatever","baseball","login",
+  "admin","letmein","iloveyou","trustno1","starwars","computer","michelle",
+  "jessica","pepper","1234","1234567","654321","7777777","qwerty123",
+  "zxcvbnm","asdfgh","killer","george","samsung","asdf","qazwsx","liverpool",
+  "cheese","matrix"
+]);
+
+const COMMON_WORDS = [
+  "love","happy","summer","winter","spring","autumn","banana","orange",
+  "apple","tiger","lion","eagle","river","mountain","ocean","forest",
+  "garden","window","silver","golden","secret","hello","world","magic",
+  "power","storm","thunder","rainbow","butterfly","elephant","dolphin",
+  "penguin","rocket","planet","coffee","chocolate","music","guitar",
+  "dance","smile","dream","friend","family","school","college","cricket",
+  "football","bangladesh","dhaka","germany","berlin","student","teacher"
+];
+
+const POOL_SIZES = { lowercase: 26, uppercase: 26, digits: 10, symbols: 32 };
+
+function hasRepeatedChars(pw) { return /(.)\1\1/.test(pw); }
+
+function hasSequence(pw) {
+  const lowered = pw.toLowerCase();
+  const seq = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const reversed = seq.split("").reverse().join("");
+  for (let i = 0; i < lowered.length - 2; i++) {
+    const chunk = lowered.slice(i, i + 3);
+    if (seq.includes(chunk) || reversed.includes(chunk)) return true;
+  }
+  return false;
+}
+
+function estimateEntropyBits(pw, checks) {
+  let pool = 0;
+  if (checks.has_lowercase) pool += POOL_SIZES.lowercase;
+  if (checks.has_uppercase) pool += POOL_SIZES.uppercase;
+  if (checks.has_digits) pool += POOL_SIZES.digits;
+  if (checks.has_symbols) pool += POOL_SIZES.symbols;
+  if (pool === 0 || pw.length === 0) return 0;
+  return Math.round(pw.length * Math.log2(pool) * 10) / 10;
+}
+
+function estimateCrackTime(bits) {
+  if (bits < 28) return "seconds to minutes (rough estimate)";
+  if (bits < 36) return "minutes to hours (rough estimate)";
+  if (bits < 50) return "days to months (rough estimate)";
+  if (bits < 65) return "years (rough estimate)";
+  if (bits < 80) return "decades or more (rough estimate)";
+  return "centuries or more (rough estimate)";
+}
+
+function labelForScore(score) {
+  if (score < 25) return "Weak";
+  if (score < 45) return "Fair";
+  if (score < 65) return "Good";
+  if (score < 85) return "Strong";
+  return "Very Strong";
+}
+
+/* Scoring mirrors check_password() in password_checker.py exactly. */
+function checkPassword(pw) {
+  const checks = {
+    has_lowercase: /[a-z]/.test(pw),
+    has_uppercase: /[A-Z]/.test(pw),
+    has_digits: /[0-9]/.test(pw),
+    has_symbols: /[^A-Za-z0-9]/.test(pw),
+    length_at_least_8: pw.length >= 8,
+    length_at_least_12: pw.length >= 12,
+    length_at_least_16: pw.length >= 16
+  };
+  const isCommon = COMMON_PASSWORDS.has(pw.toLowerCase());
+  const suggestions = [];
+  let score = 0;
+
+  score += Math.min(pw.length, 20) * 2;
+  if (pw.length < 8) suggestions.push("Make it at least 8 characters long (12+ is better).");
+  else if (pw.length < 12) suggestions.push("Aim for 12 or more characters — length helps a lot.");
+  else if (pw.length < 16) suggestions.push("16+ characters would make it even stronger.");
+
+  const varietyTips = {
+    has_lowercase: "Add lowercase letters (a-z).",
+    has_uppercase: "Add uppercase letters (A-Z).",
+    has_digits: "Add digits (0-9).",
+    has_symbols: "Add symbols such as !, @, # or $."
+  };
+  for (const key of Object.keys(varietyTips)) {
+    if (checks[key]) score += 10;
+    else suggestions.push(varietyTips[key]);
+  }
+
+  if (isCommon) {
+    score = Math.min(score, 5);
+    suggestions.push("This is a very common password — attackers try it first. Choose something unique.");
+  }
+  if (COMMON_WORDS.some(w => pw.toLowerCase().includes(w))) {
+    score -= 15;
+    suggestions.push("It contains a common dictionary word. Combine several unrelated words or add random characters.");
+  }
+  if (hasRepeatedChars(pw)) {
+    score -= 10;
+    suggestions.push("Avoid repeating the same character (like 'aaa').");
+  }
+  if (hasSequence(pw)) {
+    score -= 10;
+    suggestions.push("Avoid sequences like 'abc' or '123'.");
+  }
+
+  /* Bonus: no predictable patterns (and not tiny) earns 20 points. */
+  const hasWord = COMMON_WORDS.some(w => pw.toLowerCase().includes(w));
+  if (pw.length >= 8 && !isCommon && !hasWord &&
+      !hasRepeatedChars(pw) && !hasSequence(pw)) {
+    score += 20;
+  }
+
+  score = Math.max(0, Math.min(100, score));
+  if (suggestions.length === 0) {
+    suggestions.push("Nice work. Keep it unique for this account and turn on 2FA.");
+  }
+
+  const entropy = estimateEntropyBits(pw, checks);
+  /* Common passwords are tried first; formula entropy would mislead. */
+  const crackTime = isCommon
+    ? "instantly — attackers try it first (rough estimate)"
+    : estimateCrackTime(entropy);
+  return {
+    score, label: labelForScore(score), entropyBits: entropy,
+    crackTime, checks, suggestions
+  };
+}
+
+/* ---- Page wiring (only runs in a browser, not under Node tests) ---- */
+if (typeof document !== "undefined") {
+  const input = document.getElementById("password");
+  const toggle = document.getElementById("toggle");
+  const fill = document.getElementById("meterFill");
+  const labelEl = document.getElementById("label");
+  const scoreEl = document.getElementById("score");
+  const metaEl = document.getElementById("meta");
+  const checksEl = document.getElementById("checks");
+  const suggestionsEl = document.getElementById("suggestions");
+
+  const checkLabels = [
+    ["length_at_least_8", "At least 8 characters"],
+    ["length_at_least_12", "At least 12 characters"],
+    ["length_at_least_16", "At least 16 characters"],
+    ["has_lowercase", "Lowercase letters"],
+    ["has_uppercase", "Uppercase letters"],
+    ["has_digits", "Digits"],
+    ["has_symbols", "Symbols"]
+  ];
+  const colors = {
+    "Weak": "var(--weak)", "Fair": "var(--fair)", "Good": "var(--good)",
+    "Strong": "var(--strong)", "Very Strong": "var(--very-strong)"
+  };
+
+  function render() {
+    const pw = input.value;
+    if (!pw) {
+      fill.style.width = "0%";
+      labelEl.textContent = "Start typing…";
+      scoreEl.textContent = ""; metaEl.textContent = "";
+      checksEl.innerHTML = ""; suggestionsEl.innerHTML = "";
+      return;
+    }
+    const r = checkPassword(pw);
+    fill.style.width = r.score + "%";
+    fill.style.background = colors[r.label];
+    labelEl.textContent = r.label;
+    scoreEl.textContent = r.score + "/100";
+    metaEl.textContent =
+      "Entropy ~" + r.entropyBits + " bits · Crack time: " + r.crackTime;
+    checksEl.innerHTML = checkLabels.map(([key, text]) =>
+      `<li class="${r.checks[key] ? "ok" : ""}">${text}</li>`).join("");
+    suggestionsEl.innerHTML =
+      r.suggestions.map(s => `<li>${s}</li>`).join("");
+  }
+
+  input.addEventListener("input", render);
+  toggle.addEventListener("click", () => {
+    const showing = input.type === "text";
+    input.type = showing ? "password" : "text";
+    toggle.textContent = showing ? "Show" : "Hide";
+  });
+}
+
+/* Export for Node parity tests; harmless in the browser. */
+if (typeof module !== "undefined") {
+  module.exports = { checkPassword, labelForScore, estimateEntropyBits, estimateCrackTime };
+}
+</script>
+</body>
+</html>
