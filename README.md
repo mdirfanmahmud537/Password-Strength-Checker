@@ -9,7 +9,7 @@ It comes in two versions that share the same scoring logic:
 1. **Python CLI** — `password_checker.py` (hidden input, terminal report)
 2. **Web page** — `index.html` (single file, no build step, live meter)
 
-**Live demo:** https://mdirfanmahmud537.github.io/Password-Strength-Checker/
+**Live demo:** https://password-strength-checker-3m90.onrender.com *(free hosting sleeps when idle; first load may be slow)*
 
 ## Privacy by design
 
