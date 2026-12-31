@@ -14,10 +14,21 @@ It comes in two versions that share the same scoring logic:
 ## Privacy by design
 
 - Your password **never leaves your device**.
-- It is **never stored, never logged, and never sent anywhere**.
-- Neither version makes any network calls. The web page works fully offline.
+- It is **never stored, never logged, and never sent anywhere** — no
+  cookies, no local storage, no analytics. It is never even echoed back
+  into the page or the terminal report.
+- Neither version makes any network calls. The web page works fully
+  offline, loads no external resources, and carries a
+  Content-Security-Policy (`default-src 'none'; connect-src 'none'`)
+  that forbids connections even if markup were ever injected. Results
+  are rendered with `textContent` only, never as HTML, so a typed
+  password cannot inject markup into the page (no XSS sink).
 - The CLI reads the password with Python's `getpass`, so it is not echoed
   on screen or saved in your terminal scrollback.
+- There are **no dependencies at all**: Python standard library only,
+  and one self-contained HTML file. Tests enforce the import allowlist,
+  the no-network/no-storage/no-XSS-sink rules, and scan the project
+  files for credential-shaped strings.
 
 > Tip: try fake passwords first (like the examples below) before checking a
 > real one — that is a good habit with any password tool.
@@ -36,7 +47,7 @@ report like this (for the fake password `aB3$xY9!qW7&`):
 ```text
 Score:      84/100  [################----]  Strong
 Entropy:    ~78.7 bits (rough estimate)
-Crack time: decades or more (rough estimate)
+Crack time: centuries to millennia (rough estimate)
 
 Checks:
   [yes] At least 8 characters
@@ -69,17 +80,17 @@ The score is out of **100 points**:
 
 | Part | Points | Idea |
 | --- | --- | --- |
-| Length | up to 40 | 2 points per character, capped at 20 characters. Length is the biggest factor. |
+| Length | up to 40 | 2 points per visible character, capped at 20 characters. Spaces, combining marks and invisible characters (zero-width spaces, BOM, …) add no length. Length is the biggest factor. |
 | Character variety | up to 40 | 10 points each for lowercase, uppercase, digits, and symbols. |
 | Common password | capped at 5 | If it is on the sample common-password list (e.g. `password123`), attackers try it first — it is Weak no matter what. |
-| Common variant | capped at 20 | Predictable mutations like `Password1!`, `P@ssw0rd` or `letmein2024` are tried automatically too. |
-| Dictionary word | −15 | Contains an everyday word like `summer` or `tiger` (but `love` inside `gloves` does not count). |
-| Repeated block | −20, capped at 24 | Built by repeating one block, like `abcabcabc...` or `aaaaaaaa`. |
+| Common variant | capped at 20 | Predictable mutations like `Password1!`, `P@ssw0rd`, `letmein2024`, `123456789!`, `2024!Password`, `myPassword123!`, or lookalike spellings (fullwidth `ｐａｓｓｗｏｒｄ`, Cyrillic `Pаssword`) are tried automatically too. |
+| Dictionary word | −15 | Contains an everyday word like `summer` or `tiger`, including leet spellings like `Summ3r` (but `love` inside `gloves` does not count). |
+| Repeated block | −10/−20, length credit for one copy only | Built by repeating one block, like `abcabcabc...`, `aaaaaaaa`, or a strong block pasted twice — repeating it adds no real strength. |
 | Repeated characters | −10 | Runs like `aaa` or `111`. |
-| Sequences / keyboard walks | −10 | Runs like `abc`, `123`, `qwerty` or `asdf`. |
+| Sequences / keyboard walks | −10; long walks capped | Runs like `abc`, `123`, `qwerty`, column walks like `1qaz2wsx`, or the shifted row `!@#$%`. A walk covering most of the password (e.g. `Qwertyuiop!123`) is capped at Fair, or Weak if it covers nearly all of it. |
 | Year / date | −5 | Contains a year like `2024` — easy to guess or find. |
-| Pattern-free bonus | +20 | At least 8 characters and none of the predictable patterns above. |
-| Length caps | <8 chars: max 24; <12 chars: max 64 | Variety cannot rescue a short password: `aB1!` is Weak, and 8 characters can be at most Good. |
+| Pattern-free bonus | +20 | At least 8 characters (12+, or 8+ with 3+ character types) and none of the predictable patterns above. |
+| Length caps | <8 chars: max 24; <12 chars: max 64 | Variety cannot rescue a short password: `aB1!` is Weak, and 8 characters can be at most Good. Repeated blocks are judged by their effective length. |
 
 Labels: **Weak** (0–24), **Fair** (25–44), **Good** (45–64),
 **Strong** (65–84), **Very Strong** (85–100).
@@ -99,7 +110,11 @@ categories follow that maths (40 bits ≈ 2 minutes of guessing, 60 bits
 ≈ a few years, 80 bits ≈ millions of years). A password built by
 repeating one block only gets entropy credit for the block itself, and
 common passwords/variants report a low *effective* entropy because
-attackers try them first. Real times
+attackers try them first. The reported entropy is also discounted for
+each predictable pattern found (dictionary word, year, sequence or
+keyboard walk, repeated characters) and capped for long keyboard walks
+and dictionary-word-plus-year passwords, so the crack time cannot claim
+"centuries" for something like `Summer2024!`. Real times
 depend heavily on how a site stored the password (bcrypt/argon2 are far
 slower to attack). Treat it as an educational category, **not a promise**.
 
@@ -112,6 +127,10 @@ slower to attack). Treat it as an educational category, **not a promise**.
 - A high score does not make a reused password safe. Use a **unique**
   password for every account, ideally from a password manager, and turn on
   **two-factor authentication (2FA)**.
+- Python and browsers ship different Unicode versions, so a brand-new
+  code point (for example a just-added emoji or combining mark) can be
+  classified slightly differently by the two versions. Ordinary
+  passwords, including Bengali and emoji, agree exactly.
 
 ## Examples (fake passwords only)
 
@@ -119,9 +138,12 @@ slower to attack). Treat it as an educational category, **not a promise**.
 | --- | --- | --- |
 | `password123` | Weak | On the common-password list. |
 | `Password1!` | Weak (20) | Predictable variant of a common password. |
+| `123456789!` | Weak (10) | Numeric common password plus a symbol is still a variant. |
 | `aB1!` | Weak (24) | Every character type, but only 4 characters. |
 | `Summer2024!` | Fair (42) | Dictionary word + predictable year. |
+| `Qwertyuiop!123` | Fair (44) | One long keyboard walk, capped. |
 | `Kx9#mQ2$vL` | Good (64) | Mixed types, but only 10 characters (capped). |
+| `Xk9#mQ2$vLXk9#mQ2$vL` | Good (50) | A strong block pasted twice is no stronger than once. |
 | `Tr7$kQ9!mZ2#xW8p` | Very Strong (92) | 16 characters, all types, no patterns. |
 
 ## Tests
@@ -132,7 +154,9 @@ python3 -m pytest tests/ -v
 
 Tests cover weak/common passwords and their variants, strong passwords,
 penalties, label boundaries, entropy, edge cases (empty, spaces-only,
-Unicode, emoji), and — when Node is available — exact Python/JavaScript
+invisible characters, Unicode, emoji), the privacy rules above
+(no network, no storage, no XSS sinks, no committed secrets, no
+dependencies), and — when Node is available — exact Python/JavaScript
 parity on a corpus of fake passwords (`tests/test_parity.py`).
 
 ## Learning notes

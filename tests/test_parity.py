@@ -32,6 +32,16 @@ CASES = [
     "aaaBBB111!!!", "Abcdef123!xy", "abcdefghijkl", "Dhaka2026!x",
     "zxcvbnm123", "9876543210", "aB3$xY9!qW7&",
     "hello world this is long", "   aB1!xY9#   ",
+    # 2026-12-31 audit: common variants, repeats, keyboard walks,
+    # leet dictionary words, lookalikes and invisible characters.
+    "123456!", "123456789!", "abc123!", "aa123456!", "2024!Password",
+    "myPassword123!", "passwordpassword", "Xk9#mQ2$vLXk9#mQ2$vL",
+    "!Abc123Abc123Abc123", "Qwertyuiop!123", "Asdfghjkl123!@#",
+    "1qaz2wsx!QAZ", "!@#$%^&*()_+", "13579!aB", "place9!xQ2",
+    "Summ3r2024!", "T1ger2024!", "ｐａｓｓｗｏｒｄ123!", "Pаssword123!",
+    "a" + "\u200b" * 15, "\ufeff" * 8, "\x85" * 8, "\x1c" * 8,
+    "a" + "\u0301" * 15, "\U0001f600\ufe0f" * 8, "½¼¾⅓⅔⅛1!aB",
+    "welcomehome1", "𐐨summer2024!",
 ]
 
 NODE_RUNNER = """
@@ -70,9 +80,91 @@ def test_javascript_matches_python():
 def test_no_network_calls_in_either_version():
     py = (ROOT / "password_checker.py").read_text()
     html = (ROOT / "index.html").read_text()
-    for forbidden in ["urllib", "socket", "requests."]:
-        assert forbidden not in py
-    for forbidden in ["fetch(", "XMLHttpRequest", "WebSocket"]:
-        assert forbidden not in html
-    # Suggestions/checks must be rendered with textContent, not innerHTML.
-    assert ".innerHTML" not in html
+    for forbidden in ["urllib", "socket", "requests.", "http.client",
+                      "ftplib", "smtplib", "subprocess", "os.system",
+                      "logging", "open("]:
+        assert forbidden not in py, forbidden
+    for forbidden in ["fetch(", "XMLHttpRequest", "WebSocket",
+                      "sendBeacon", "EventSource", "import(",
+                      "localStorage", "sessionStorage", "indexedDB",
+                      "document.cookie", "caches."]:
+        assert forbidden not in html, forbidden
+    # No external resources at all: the only URL in the page is the
+    # SVG namespace inside the data-URI favicon (never fetched).
+    urls = re.findall(r"https?://[^\s\"'<>%]+", html)
+    assert urls == ["http://www.w3.org/2000/svg"], urls
+    assert "<script src" not in html
+    assert "@import" not in html
+    assert "url(" not in html
+    # Defence in depth: the CSP forbids connections and external
+    # resources even if markup were ever injected into the page.
+    assert "Content-Security-Policy" in html
+    assert "default-src 'none'" in html
+    assert "connect-src 'none'" in html
+    assert 'name="referrer" content="no-referrer"' in html
+    # Suggestions/checks must be rendered with textContent only —
+    # no HTML-parsing sink may ever touch the typed password (XSS).
+    assert "textContent" in html
+    for sink in [".innerHTML", ".outerHTML", "insertAdjacentHTML",
+                 "document.write", "eval(", "new Function",
+                 "setAttribute(\"href\"", "setAttribute('href'"]:
+        assert sink not in html, sink
+    # The meter must not keep announcing the previous password's
+    # label/score after the input is cleared.
+    assert 'removeAttribute("aria-valuetext")' in html
+
+
+def test_python_imports_are_stdlib_allowlist_only():
+    # No third-party dependencies: the CLI imports only these stdlib
+    # modules, none of which can make a network call as used here.
+    import ast
+    tree = ast.parse((ROOT / "password_checker.py").read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported <= {"__future__", "getpass", "math", "re",
+                        "unicodedata", "dataclasses"}, imported
+    # And no dependency manifests exist to pull anything in.
+    for manifest in ["requirements.txt", "package.json", "Pipfile",
+                     "pyproject.toml", "setup.py"]:
+        assert not (ROOT / manifest).exists(), manifest
+
+
+def test_no_secrets_committed_in_project_files():
+    # Credential-shaped strings must never appear in the repo. The
+    # patterns are built so this test file does not match itself.
+    patterns = [
+        r"ghp_" + r"[A-Za-z0-9]{20,}",
+        r"github_pat_" + r"[A-Za-z0-9_]{20,}",
+        r"sk-" + r"[A-Za-z0-9]{20,}",
+        r"AKIA" + r"[A-Z0-9]{16}",
+        r"BEGIN [A-Z ]*PRIVATE" + r" KEY",
+        r"xox[baprs]-" + r"[A-Za-z0-9-]{10,}",
+    ]
+    for path in [ROOT / "password_checker.py", ROOT / "index.html",
+                 ROOT / "README.md",
+                 ROOT / "tests" / "test_password_checker.py",
+                 ROOT / "tests" / "test_parity.py"]:
+        text = path.read_text()
+        for pattern in patterns:
+            assert not re.search(pattern, text), (path.name, pattern)
+
+
+def test_cli_report_never_prints_the_password():
+    # print_report receives only the Result; even so, prove a marker
+    # password cannot appear in anything the CLI prints.
+    import contextlib
+    import io
+
+    from password_checker import check_password, print_report
+    marker = "ZqxMarker987!<script>"
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        print_report(check_password(marker))
+    output = buffer.getvalue()
+    assert marker not in output
+    assert "ZqxMarker987" not in output
+    assert "<script>" not in output

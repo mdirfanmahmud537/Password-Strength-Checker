@@ -2,6 +2,11 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<!-- Defence in depth for privacy: even if markup were ever injected,
+     this policy forbids every network connection and external resource.
+     Only the inline script/style below and the data-URI favicon run. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="description" content="Beginner-friendly password strength checker. Your password never leaves this device.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🔐</text></svg>">
@@ -58,8 +63,14 @@
     transition: width .3s ease, background .3s ease;
   }
   .score-line { display: flex; justify-content: space-between; font-weight: 600; }
-  .meta { color: var(--muted); font-size: .9rem; margin-top: .25rem; }
+  .meta { color: var(--muted); font-size: .9rem; margin-top: .25rem; overflow-wrap: anywhere; }
   ul { padding-left: 1.2rem; line-height: 1.6; }
+  li { overflow-wrap: anywhere; }
+  input::placeholder { color: var(--muted); opacity: 1; }
+  @media (max-width: 400px) { .card { padding: 1.25rem; } }
+  @media (prefers-reduced-motion: reduce) {
+    .meter-fill { transition: none; }
+  }
   .checks { list-style: none; padding: 0; }
   .checks li::before { content: "✗ "; color: var(--weak); font-weight: 700; }
   .checks li.ok::before { content: "✓ "; color: var(--strong); }
@@ -90,7 +101,7 @@
        aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
     <div class="meter-fill" id="meterFill"></div>
   </div>
-  <div class="score-line" aria-live="polite">
+  <div class="score-line" aria-live="polite" aria-atomic="true">
     <span id="label">Start typing…</span>
     <span id="score"></span>
   </div>
@@ -137,9 +148,43 @@ const POOL_SIZES = {
   lowercase: 26, uppercase: 26, digits: 10, symbols: 32, other_letters: 50
 };
 
-/* Characters as Unicode code points, matching list(password) in Python.
-   (pw.length counts UTF-16 units, so one emoji would count as 2.) */
-function charsOf(pw) { return [...pw.normalize("NFC")]; }
+/* Countable ("visible base") characters as Unicode code points,
+   matching _chars in Python. (pw.length counts UTF-16 units, so one
+   emoji would count as 2.) Combining marks (M), separators/spaces
+   (Z) and control/format/private-use characters (Cc/Cf/Cs/Co, e.g.
+   zero-width spaces or a BOM) do not count towards length or
+   entropy: invisible padding must not make a password look long.
+   Unassigned code points (Cn) DO count, as symbols, so a brand-new
+   emoji agrees between an older Python and a newer browser. Neither
+   Python's isspace nor JavaScript's \s is used — they disagree
+   about U+FEFF/U+0085. */
+function charsOf(pw) {
+  return [...pw.normalize("NFC")].filter(c => !/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{M}\p{Z}]/u.test(c));
+}
+
+const LEET = { "@": "a", "4": "a", "0": "o", "1": "i", "3": "e",
+               "5": "s", "7": "t", "$": "s", "!": "i" };
+
+/* Cyrillic/Greek letters that look like Latin ones, for spotting
+   predictable variants such as 'Pаssword' (Cyrillic а). */
+const HOMOGLYPHS = {
+  "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+  "у": "y", "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d",
+  "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o",
+  "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "ω": "w"
+};
+
+/* Normalise for pattern detection only (never stored): NFKC folds
+   fullwidth/circled/mathematical letters to plain ones, homoglyphs
+   fold to Latin, invisible characters are removed so they cannot
+   break up a recognisable pattern. Spaces are kept. */
+function normalizeForDetection(pw) {
+  const text = pw.normalize("NFKC").toLowerCase();
+  return [...text]
+    .map(c => HOMOGLYPHS[c] || c)
+    .filter(c => !/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{M}]/u.test(c))
+    .join("");
+}
 
 function hasRepeatedChars(pw) {
   const chars = charsOf(pw);
@@ -149,84 +194,169 @@ function hasRepeatedChars(pw) {
   return false;
 }
 
-/* A block repeated to build most of the password, e.g. 'abcabcabc...' */
+/* A block repeated to build most of the password, e.g. 'abcabcabc...',
+   a strong block pasted twice, or a repeated block behind a short
+   prefix ('!Abc123Abc123Abc123'). Mirrors _repeated_block in Python:
+   the repeated part must cover at least 60% of the countable
+   characters; two repeats suffice for blocks of 4+, three for
+   shorter blocks; the offset search is limited to 512 characters. */
 function repeatedBlock(pw) {
   const chars = charsOf(pw);
   const n = chars.length;
-  for (let blockLen = 1; blockLen <= Math.floor(n / 3); blockLen++) {
-    const block = chars.slice(0, blockLen).join("");
-    let repeats = 0, pos = 0;
-    while (chars.slice(pos, pos + blockLen).join("") === block) {
-      repeats++; pos += blockLen;
-    }
-    if (repeats >= 3 && pos >= Math.max(6, Math.floor(n * 0.75))) {
-      return { blockLen, repeats };
+  if (n < 6) return null;
+  const maxStart = n <= 512 ? Math.min(8, Math.floor(n / 4)) : 0;
+  const maxBlock = n <= 512 ? Math.floor(n / 2) : Math.floor(n / 3);
+  const minCovered = Math.max(6, Math.ceil(n * 0.6));
+  for (let blockLen = 1; blockLen <= maxBlock; blockLen++) {
+    const minRepeats = blockLen >= 4 ? 2 : 3;
+    for (let start = 0; start <= maxStart; start++) {
+      if (start + blockLen * minRepeats > n) continue;
+      const block = chars.slice(start, start + blockLen).join("");
+      let repeats = 0, pos = start;
+      while (chars.slice(pos, pos + blockLen).join("") === block) {
+        repeats++; pos += blockLen;
+      }
+      if (repeats >= minRepeats && pos - start >= minCovered) {
+        return { blockLen, repeats, covered: pos - start };
+      }
     }
   }
   return null;
 }
 
-function hasSequence(pw) {
-  /* Alphabet and digits separately, so 'yz0' is not a false sequence.
-     Keyboard walks like 'qwerty' count too. */
-  const chars = charsOf(pw.toLowerCase());
-  const rows = [
-    "abcdefghijklmnopqrstuvwxyz", "0123456789", "1234567890",
-    "qwertyuiop", "asdfghjkl", "zxcvbnm"
-  ];
-  for (let i = 0; i < chars.length - 2; i++) {
-    const chunk = chars.slice(i, i + 3).join("");
-    for (const row of rows) {
-      if (row.includes(chunk) || [...row].reverse().join("").includes(chunk)) {
-        return true;
+/* Keyboard rows, the shifted number row, keyboard columns
+   ('1qaz', '2wsx', ... — the classic '1qaz2wsx' walk) and numpad
+   columns. Alphabet and digits separately, so 'yz0' is not a false
+   sequence. Every-other-character runs only count at 5+, so ordinary
+   words containing 'ace' are not flagged. */
+const SEQUENCE_ROWS = [
+  "abcdefghijklmnopqrstuvwxyz", "0123456789", "1234567890",
+  "qwertyuiop", "asdfghjkl", "zxcvbnm", "!@#$%^&*()_+",
+  "1qaz", "2wsx", "3edc", "4rfv", "5tgb", "6yhn",
+  "7ujm", "8ik,", "9ol.", "0p;/",
+  "!qaz", "@wsx", "#edc", "$rfv", "%tgb", "^yhn",
+  "&ujm", "*ik,", "(ol.", ")p;/",
+  "741", "852", "963"
+];
+const STEP_ROWS = ["02468", "13579", "acegikmoqsuwy", "bdfhjlnprtvxz"];
+
+function gramsOf(rows, size) {
+  const grams = new Set();
+  for (const row of rows) {
+    for (const text of [row, [...row].reverse().join("")]) {
+      for (let i = 0; i + size <= text.length; i++) {
+        grams.add(text.slice(i, i + size));
       }
     }
   }
-  return false;
+  return grams;
 }
+const SEQUENCE_GRAMS = gramsOf(SEQUENCE_ROWS, 3);
+const STEP_GRAMS = gramsOf(STEP_ROWS, 5);
+
+/* Longest sequence/keyboard-walk run. A long run covering most of
+   the password ('Qwertyuiop!123') is far more predictable than a
+   short incidental 'abc', so the caller penalises it more. */
+function sequenceRunLength(pw) {
+  const chars = [...normalizeForDetection(pw)];
+  const covered = new Array(chars.length).fill(false);
+  for (let i = 0; i < chars.length - 2; i++) {
+    if (SEQUENCE_GRAMS.has(chars.slice(i, i + 3).join(""))) {
+      covered[i] = covered[i + 1] = covered[i + 2] = true;
+    }
+  }
+  for (let i = 0; i < chars.length - 4; i++) {
+    if (STEP_GRAMS.has(chars.slice(i, i + 5).join(""))) {
+      for (let j = i; j < i + 5; j++) covered[j] = true;
+    }
+  }
+  let longest = 0, current = 0;
+  for (const flag of covered) {
+    current = flag ? current + 1 : 0;
+    longest = Math.max(longest, current);
+  }
+  return longest;
+}
+
+function hasSequence(pw) { return sequenceRunLength(pw) >= 3; }
 
 function containsCommonWord(pw) {
   /* 'love' inside 'gloves' / 'lion' inside 'million' do not count;
-     'Summer2024!' does. Mirrors _contains_common_word in Python. */
-  const lowered = pw.normalize("NFC").toLowerCase();
-  for (const word of COMMON_WORDS) {
-    let from = 0;
-    for (;;) {
-      const idx = lowered.indexOf(word, from);
-      if (idx === -1) break;
-      const before = idx > 0 ? [...lowered.slice(0, idx)].pop() : "";
-      const after = lowered.slice(idx + word.length)[0] || "";
-      const beforeIsLetter = /\p{L}/u.test(before);
-      const afterIsLetter = /\p{L}/u.test(after);
-      if (word.length <= 4) {
-        if (!beforeIsLetter && !afterIsLetter) return true;
-      } else if (!(beforeIsLetter && afterIsLetter)) {
-        return true;
+     'Summer2024!' does. Alphabetic common passwords count as words
+     too ('welcomehome1'), and leet spellings are checked ('Summ3r').
+     Mirrors _contains_common_word in Python. */
+  const keyboardWalks = new Set(["qwerty", "asdfgh", "zxcvbnm", "qazwsx", "asdf"]);
+  const words = COMMON_WORDS.concat([...COMMON_PASSWORDS].filter(
+    w => /^[a-z]+$/.test(w) && w.length >= 5 && !keyboardWalks.has(w)));
+  const lowered = normalizeForDetection(pw);
+  const texts = [lowered,
+    [...lowered].map(c => LEET[c] || c).join("")];
+  for (const text of texts) {
+    for (const word of words) {
+      let from = 0;
+      for (;;) {
+        const idx = text.indexOf(word, from);
+        if (idx === -1) break;
+        /* Neighbouring code points (not UTF-16 units, so an astral
+           letter before the word is recognised as a letter). */
+        let before = "";
+        if (idx > 0) {
+          before = text[idx - 1];
+          const code = text.charCodeAt(idx - 1);
+          if (code >= 0xdc00 && code <= 0xdfff && idx > 1) {
+            before = text.slice(idx - 2, idx);
+          }
+        }
+        const end = idx + word.length;
+        const after = end < text.length
+          ? String.fromCodePoint(text.codePointAt(end)) : "";
+        const beforeIsLetter = /\p{L}/u.test(before);
+        const afterIsLetter = /\p{L}/u.test(after);
+        if (word.length <= 4) {
+          if (!beforeIsLetter && !afterIsLetter) return true;
+        } else if (!(beforeIsLetter && afterIsLetter)) {
+          return true;
+        }
+        from = idx + 1;
       }
-      from = idx + 1;
     }
   }
   return false;
 }
 
-const LEET = { "@": "a", "4": "a", "0": "o", "1": "i", "3": "e",
-               "5": "s", "7": "t", "$": "s", "!": "i" };
-
 function isCommonVariant(pw) {
-  /* Predictable variants: 'Password1!', 'P@ssw0rd', 'letmein2024'. */
-  const lowered = pw.normalize("NFC").toLowerCase();
+  /* Predictable variants: 'Password1!', 'P@ssw0rd', 'letmein2024',
+     '123456789!', '2024!Password', 'myPassword123!'. */
+  const lowered = normalizeForDetection(pw);
   if (COMMON_PASSWORDS.has(lowered)) return true;
   const decoded = [...lowered].map(c => LEET[c] || c).join("");
   const letters = decoded.replace(/[^a-z]/g, "");
   let trimmed = lowered.replace(/[^a-z]+$/, "").replace(/\d+$/, "");
   const trimmedDecoded = [...trimmed].map(c => LEET[c] || c).join("")
     .replace(/[^a-z]/g, "");
-  return COMMON_PASSWORDS.has(letters) ||
-         COMMON_PASSWORDS.has(trimmed) ||
-         COMMON_PASSWORDS.has(trimmedDecoded);
+  if (COMMON_PASSWORDS.has(letters) ||
+      COMMON_PASSWORDS.has(trimmed) ||
+      COMMON_PASSWORDS.has(trimmedDecoded)) {
+    return true;
+  }
+  /* A common password with only a few extra characters around it is
+     still a variant, whichever side the extras are on. */
+  const alnum = lowered.replace(/[^a-z0-9]/g, "");
+  for (const candidate of [alnum, letters]) {
+    for (const common of COMMON_PASSWORDS) {
+      const allowedExtra = common.length >= 5 ? 4 : 2;
+      if (candidate.includes(common) &&
+          candidate.length - common.length <= allowedExtra) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
-function hasYear(pw) { return /(?:19|20)\d\d/.test(pw); }
+function hasYear(pw) {
+  return /(?:19|20)\d\d/.test(normalizeForDetection(pw));
+}
 
 function estimateEntropyBits(pw, checks) {
   let pool = 0;
@@ -240,10 +370,10 @@ function estimateEntropyBits(pw, checks) {
   const block = repeatedBlock(pw);
   let bits;
   if (block) {
-    /* Only the repeated block itself is unpredictable. */
-    const rest = chars.length - block.blockLen * block.repeats;
-    bits = (block.blockLen + Math.max(rest, 0)) * Math.log2(pool) +
-           Math.log2(block.repeats);
+    /* Only one copy of the block (plus non-repeated characters) is
+       unpredictable; extra copies add almost nothing. */
+    const effective = chars.length - (block.repeats - 1) * block.blockLen;
+    bits = effective * Math.log2(pool) + Math.log2(block.repeats);
   } else {
     bits = chars.length * Math.log2(pool);
   }
@@ -273,12 +403,15 @@ function labelForScore(score) {
 function checkPassword(rawPw) {
   const pw = rawPw.normalize("NFC");
   const chars = [...pw];
-  const length = chars.length;
-  const isSymbol = c => !/\s/u.test(c) && !/[\p{L}\p{N}\p{M}]/u.test(c);
+  /* Length counts visible base characters only (see charsOf). */
+  const length = charsOf(pw).length;
+  /* Punctuation and symbols/emoji (P and S) count as symbols;
+     invisible/control characters do not. */
+  const isSymbol = c => /[\p{P}\p{S}\p{Cn}]/u.test(c);
   const checks = {
     has_lowercase: chars.some(c => /\p{Ll}/u.test(c)),
     has_uppercase: chars.some(c => /\p{Lu}/u.test(c)),
-    has_digits: chars.some(c => /\p{Nd}/u.test(c)),
+    has_digits: chars.some(c => /\p{N}/u.test(c)),
     has_symbols: chars.some(isSymbol),
     has_other_letters: chars.some(
       c => /\p{L}/u.test(c) && !/\p{Ll}/u.test(c) && !/\p{Lu}/u.test(c)),
@@ -286,18 +419,24 @@ function checkPassword(rawPw) {
     length_at_least_12: length >= 12,
     length_at_least_16: length >= 16
   };
-  const isCommon = COMMON_PASSWORDS.has(pw.toLowerCase());
+  const isCommon = COMMON_PASSWORDS.has(normalizeForDetection(pw));
   const isVariant = isCommonVariant(pw);
   const hasRepeat = hasRepeatedChars(pw);
-  const hasBlock = repeatedBlock(pw) !== null;
-  const hasSeq = hasSequence(pw);
+  const block = repeatedBlock(pw);
+  const hasBlock = block !== null;
+  const sequenceRun = sequenceRunLength(pw);
+  const hasSeq = sequenceRun >= 3;
   const hasWord = containsCommonWord(pw);
   const hasYr = hasYear(pw);
-  const whitespaceOnly = length > 0 && pw.trim() === "";
+  const invisibleOnly = chars.length > 0 && length === 0;
+  /* Repeating a block earns length credit for one copy only. */
+  const scoringLength = block
+    ? length - (block.repeats - 1) * block.blockLen
+    : length;
   const suggestions = [];
   let score = 0;
 
-  score += Math.min(length, 20) * 2;
+  score += Math.min(scoringLength, 20) * 2;
   if (length < 8) suggestions.push("Make it at least 8 characters long (12+ is better).");
   else if (length < 12) suggestions.push("Aim for 12 or more characters — length helps a lot.");
   else if (length < 16) suggestions.push("16+ characters would make it even stronger.");
@@ -320,14 +459,15 @@ function checkPassword(rawPw) {
     score = Math.min(score, 20);
     suggestions.push("This is a predictable variant of a common password (like 'Password1!') — attackers try these mutations automatically. Choose something unrelated.");
   }
-  if (hasWord) {
+  if (hasWord && !isVariant) {
     score -= 15;
     suggestions.push("It contains a common dictionary word. Combine several unrelated words or add random characters.");
   }
   if (hasBlock) {
-    score -= 20;
-    suggestions.push("It is built by repeating the same block — repeating a short pattern does not make a password long. Use unrelated characters.");
-  } else if (hasRepeat) {
+    score -= block.repeats >= 3 ? 20 : 10;
+    suggestions.push("It is built by repeating the same block — repeating a pattern does not make a password long. Use unrelated characters.");
+  }
+  if (hasRepeat) {
     score -= 10;
     suggestions.push("Avoid repeating the same character (like 'aaa').");
   }
@@ -339,23 +479,30 @@ function checkPassword(rawPw) {
     score -= 5;
     suggestions.push("Avoid years and dates — they are easy to guess or find.");
   }
-  if (whitespaceOnly) {
-    suggestions.push("Spaces alone are not a password — add real characters.");
+  if (invisibleOnly) {
+    suggestions.push("Spaces or invisible characters alone are not a password — add real characters.");
   }
 
   const varietyCount = Object.keys(varietyTips)
     .filter(k => checks[k]).length;
   if (length >= 8 && (length >= 12 || varietyCount >= 3) &&
       !isVariant && !hasWord && !hasRepeat && !hasBlock &&
-      !hasSeq && !hasYr && !whitespaceOnly) {
+      !hasSeq && !hasYr && !invisibleOnly) {
     score += 20;
   }
 
-  /* Length caps: variety cannot rescue a short password. */
-  if (length < 8) score = Math.min(score, 24);
-  else if (length < 12) score = Math.min(score, 64);
-  if (whitespaceOnly) score = Math.min(score, 5);
-  if (hasBlock) score = Math.min(score, 24);
+  /* Length caps: variety cannot rescue a short password. Repeated
+     blocks are judged by their effective (scoring) length. */
+  if (scoringLength < 8) score = Math.min(score, 24);
+  else if (scoringLength < 12) score = Math.min(score, 64);
+  if (invisibleOnly) score = Math.min(score, 5);
+  /* A long keyboard walk covering most of the password is
+     predictable however many character types it touches. */
+  if (sequenceRun >= 8 && sequenceRun * 4 >= length * 3) {
+    score = Math.min(score, 24);
+  } else if (sequenceRun >= 6 && sequenceRun * 2 >= length) {
+    score = Math.min(score, 44);
+  }
 
   score = Math.max(0, Math.min(100, score));
   if (suggestions.length === 0) {
@@ -363,7 +510,22 @@ function checkPassword(rawPw) {
   }
 
   let entropy = estimateEntropyBits(pw, checks);
+  /* The pool formula assumes random characters, so discount it for
+     each predictable pattern: crack time must not claim "centuries"
+     for 'Summer2024!' or a keyboard walk. */
+  if (hasWord) entropy -= 20;
+  if (hasYr) entropy -= 10;
+  if (hasSeq) entropy -= 10;
+  if (hasRepeat) entropy -= 10;
+  entropy = Math.max(0, entropy);
+  if (sequenceRun >= 8 && sequenceRun * 4 >= length * 3) {
+    entropy = Math.min(entropy, 25);
+  } else if (sequenceRun >= 6 && sequenceRun * 2 >= length) {
+    entropy = Math.min(entropy, 35);
+  }
+  if (hasWord && hasYr && length <= 18) entropy = Math.min(entropy, 38);
   if (isVariant) entropy = Math.min(entropy, 15);
+  entropy = Math.round(entropy * 10) / 10;
   const crackTime = isVariant
     ? "instantly — attackers try it first (rough estimate)"
     : estimateCrackTime(entropy);
@@ -404,7 +566,11 @@ if (typeof document !== "undefined") {
     el.replaceChildren(...items.map(({ text, ok }) => {
       const li = document.createElement("li");
       li.textContent = text;
-      if (ok) li.className = "ok";
+      if (ok !== undefined) {
+        /* The ✓/✗ marker is decorative; say the state in words. */
+        li.setAttribute("aria-label", text + (ok ? ", passed" : ", not yet"));
+        if (ok) li.className = "ok";
+      }
       return li;
     }));
   }
@@ -413,7 +579,10 @@ if (typeof document !== "undefined") {
     const pw = input.value;
     if (!pw) {
       fill.style.width = "0%";
+      fill.style.background = "";
       meter.setAttribute("aria-valuenow", "0");
+      /* Do not leave the previous password's label/score announced. */
+      meter.removeAttribute("aria-valuetext");
       labelEl.textContent = "Start typing…";
       scoreEl.textContent = ""; metaEl.textContent = "";
       checksEl.replaceChildren(); suggestionsEl.replaceChildren();

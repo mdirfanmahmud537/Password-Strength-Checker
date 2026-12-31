@@ -80,13 +80,62 @@ class Result:
     suggestions: list[str] = field(default_factory=list)
 
 
-def _chars(password: str) -> list[str]:
-    """Characters as Unicode code points (matches [...pw] in JavaScript)."""
-    return list(unicodedata.normalize("NFC", password))
-
-
 def _category(char: str) -> str:
     return unicodedata.category(char)
+
+
+def _chars(password: str) -> list[str]:
+    """
+    Countable ("visible base") characters as Unicode code points.
+
+    Combining marks (category M, e.g. stacked accents or a variation
+    selector), separators/spaces (Z) and control/format/private-use
+    characters (Cc/Cf/Cs/Co, e.g. zero-width spaces or a BOM) do not
+    count towards length or entropy: padding a password with
+    invisible characters must not make it look long. Unassigned code
+    points (Cn) DO count, as symbols: a brand-new emoji is Cn in an
+    older Python but a symbol in a newer browser, and counting it in
+    both keeps the two versions in agreement. Note Python's
+    str.isspace()/strip() and JavaScript's \\s/trim() disagree about
+    characters like U+FEFF and U+0085, so neither is used here.
+    """
+    return [
+        char
+        for char in unicodedata.normalize("NFC", password)
+        if _category(char) not in ("Cc", "Cf", "Cs", "Co")
+        and _category(char)[0] not in "MZ"
+    ]
+
+
+_LEET = str.maketrans({"@": "a", "4": "a", "0": "o", "1": "i", "3": "e",
+                       "5": "s", "7": "t", "$": "s", "!": "i"})
+
+# Cyrillic/Greek letters that look like Latin ones. Used only to spot
+# predictable variants such as 'Pаssword' (with a Cyrillic а).
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+    "у": "y", "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d",
+    "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o",
+    "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "ω": "w",
+})
+
+
+def _normalize_for_detection(password: str) -> str:
+    """
+    Normalise a password for pattern detection only (never stored):
+    NFKC folds fullwidth/circled/mathematical letters to plain ones
+    ('ｐａｓｓｗｏｒｄ' -> 'password'), homoglyphs fold to Latin, and
+    invisible control/format/combining characters are removed so they
+    cannot break up a recognisable pattern. Spaces are kept, so word
+    boundaries in a passphrase still work.
+    """
+    text = unicodedata.normalize("NFKC", password).lower()
+    text = text.translate(_HOMOGLYPHS)
+    return "".join(
+        char for char in text
+        if _category(char) not in ("Cc", "Cf", "Cs", "Co")
+        and _category(char)[0] != "M"
+    )
 
 
 def _has_repeated_chars(password: str) -> bool:
@@ -96,49 +145,110 @@ def _has_repeated_chars(password: str) -> bool:
                for i in range(len(chars) - 2))
 
 
-def _repeated_block(password: str) -> tuple[int, int] | None:
+def _repeated_block(password: str) -> tuple[int, int, int] | None:
     """
     Detect a block repeated to build most of the password, e.g.
-    'Abc123Abc123Abc123!' or 'aaaaaaaaaaaaaaaaaaaa'.
-    Returns (block_length, repeat_count) or None.
+    'Abc123Abc123Abc123!', 'aaaaaaaaaaaaaaaaaaaa', a strong block
+    pasted twice ('Xk9#mQ2$vLXk9#mQ2$vL' — repeating it adds no real
+    strength), or a repeated block behind a short prefix
+    ('!Abc123Abc123Abc123').
+    Returns (block_length, repeat_count, covered_length) or None.
+    The repeated part must cover at least 60% of the countable
+    characters; a short accidental repeat is not a pattern. Two
+    repeats are enough for blocks of 4+ characters, three for shorter
+    blocks. The detailed offset search is limited to 512 characters
+    (far beyond any real password); longer inputs still get the
+    original start-anchored three-repeat check.
     """
     chars = _chars(password)
     n = len(chars)
-    for block_len in range(1, n // 3 + 1):
-        block = chars[:block_len]
-        repeats = 0
-        pos = 0
-        while chars[pos:pos + block_len] == block:
-            repeats += 1
-            pos += block_len
-        # The repeated part must cover at least 3 blocks and most of
-        # the password; a short accidental repeat is not a pattern.
-        if repeats >= 3 and pos >= max(6, int(n * 0.75)):
-            return block_len, repeats
+    if n < 6:
+        return None
+    max_start = min(8, n // 4) if n <= 512 else 0
+    max_block = n // 2 if n <= 512 else n // 3
+    min_covered = max(6, math.ceil(n * 0.6))
+    for block_len in range(1, max_block + 1):
+        min_repeats = 2 if block_len >= 4 else 3
+        for start in range(max_start + 1):
+            if start + block_len * min_repeats > n:
+                continue
+            block = chars[start:start + block_len]
+            repeats = 0
+            pos = start
+            while chars[pos:pos + block_len] == block:
+                repeats += 1
+                pos += block_len
+            if repeats >= min_repeats and pos - start >= min_covered:
+                return block_len, repeats, pos - start
     return None
 
 
-def _has_sequence(password: str) -> bool:
+# Keyboard rows, the shifted number row, keyboard columns
+# ('1qaz', '2wsx', ... — the classic '1qaz2wsx' walk), and numpad
+# columns. Alphabet and digits are separate rows so 'yz0' is NOT
+# falsely called a sequence.
+_SEQUENCE_ROWS = [
+    "abcdefghijklmnopqrstuvwxyz",
+    "0123456789",
+    "1234567890",
+    "qwertyuiop",
+    "asdfghjkl",
+    "zxcvbnm",
+    "!@#$%^&*()_+",
+    "1qaz", "2wsx", "3edc", "4rfv", "5tgb", "6yhn",
+    "7ujm", "8ik,", "9ol.", "0p;/",
+    "!qaz", "@wsx", "#edc", "$rfv", "%tgb", "^yhn",
+    "&ujm", "*ik,", "(ol.", ")p;/",
+    "741", "852", "963",
+]
+# Every-other-character runs ('13579', 'acegikmo') only count at
+# 5+ characters, so ordinary words containing 'ace' are not flagged.
+_STEP_ROWS = [
+    "02468", "13579",
+    "acegikmoqsuwy", "bdfhjlnprtvxz",
+]
+
+
+def _grams(rows: list[str], size: int) -> set[str]:
+    grams = set()
+    for row in rows:
+        for text in (row, row[::-1]):
+            for i in range(len(text) - size + 1):
+                grams.add(text[i:i + size])
+    return grams
+
+
+_SEQUENCE_GRAMS = _grams(_SEQUENCE_ROWS, 3)
+_STEP_GRAMS = _grams(_STEP_ROWS, 5)
+
+
+def _sequence_run_length(password: str) -> int:
     """
-    True for runs like 'abc', 'xyz', '123', '321' or keyboard walks
-    like 'qwerty' / 'asdf' (3+ long). Alphabet and digits are checked
-    separately so 'yz0' is NOT falsely called a sequence.
+    Length of the longest run of characters that forms a sequence or
+    keyboard walk ('abc', '321', 'qwerty', '1qaz', '!@#$', ...).
+    A run of 3+ is a sequence; a long run covering most of the
+    password ('Qwertyuiop!123') is far more predictable than a short
+    incidental 'abc' inside an otherwise random password, so the
+    caller penalises it more heavily.
     """
-    lowered = unicodedata.normalize("NFC", password).lower()
-    rows = [
-        "abcdefghijklmnopqrstuvwxyz",
-        "0123456789",
-        "1234567890",
-        "qwertyuiop",
-        "asdfghjkl",
-        "zxcvbnm",
-    ]
-    chars = list(lowered)
+    chars = list(_normalize_for_detection(password))
+    covered = [False] * len(chars)
     for i in range(len(chars) - 2):
-        chunk = "".join(chars[i:i + 3])
-        if any(chunk in row or chunk in row[::-1] for row in rows):
-            return True
-    return False
+        if "".join(chars[i:i + 3]) in _SEQUENCE_GRAMS:
+            covered[i] = covered[i + 1] = covered[i + 2] = True
+    for i in range(len(chars) - 4):
+        if "".join(chars[i:i + 5]) in _STEP_GRAMS:
+            for j in range(i, i + 5):
+                covered[j] = True
+    longest = current = 0
+    for flag in covered:
+        current = current + 1 if flag else 0
+        longest = max(longest, current)
+    return longest
+
+
+def _has_sequence(password: str) -> bool:
+    return _sequence_run_length(password) >= 3
 
 
 def _contains_common_word(password: str) -> bool:
@@ -148,33 +258,41 @@ def _contains_common_word(password: str) -> bool:
     'love' inside 'gloves' and 'lion' inside 'million' are not flagged,
     but 'Summer2024!' is.
     """
-    lowered = unicodedata.normalize("NFC", password).lower()
-    for word in COMMON_WORDS:
-        for match in re.finditer(re.escape(word), lowered):
-            before = lowered[match.start() - 1] if match.start() else ""
-            after = lowered[match.end()] if match.end() < len(lowered) else ""
-            before_is_letter = before.isalpha()
-            after_is_letter = after.isalpha()
-            if len(word) <= 4:
-                # Short words must stand alone (not touch other letters).
-                if not before_is_letter and not after_is_letter:
+    # Alphabetic common passwords ('password', 'welcome', 'dragon')
+    # count as dictionary words too, so burying one inside a longer
+    # password ('welcomehome1') is still flagged. Leet spellings are
+    # checked as well: 'Summ3r' and 'T1ger' are dictionary words.
+    keyboard_walks = {"qwerty", "asdfgh", "zxcvbnm", "qazwsx", "asdf"}
+    words = COMMON_WORDS | {
+        word for word in COMMON_PASSWORDS
+        if word.isalpha() and len(word) >= 5 and word not in keyboard_walks
+    }
+    lowered = _normalize_for_detection(password)
+    for text in (lowered, lowered.translate(_LEET)):
+        for word in words:
+            for match in re.finditer(re.escape(word), text):
+                before = text[match.start() - 1] if match.start() else ""
+                after = text[match.end()] if match.end() < len(text) else ""
+                before_is_letter = before.isalpha()
+                after_is_letter = after.isalpha()
+                if len(word) <= 4:
+                    # Short words must stand alone (not touch other letters).
+                    if not before_is_letter and not after_is_letter:
+                        return True
+                elif not (before_is_letter and after_is_letter):
                     return True
-            elif not (before_is_letter and after_is_letter):
-                return True
     return False
-
-
-_LEET = str.maketrans({"@": "a", "4": "a", "0": "o", "1": "i", "3": "e",
-                       "5": "s", "7": "t", "$": "s", "!": "i"})
 
 
 def _is_common_variant(password: str) -> bool:
     """
     True for predictable variants of common passwords, e.g.
-    'Password1!', 'P@ssw0rd', 'qwerty123!' or 'letmein2024'.
-    Attackers try these mutations automatically.
+    'Password1!', 'P@ssw0rd', 'qwerty123!', 'letmein2024',
+    '123456789!' (a numeric common password plus a symbol),
+    '2024!Password' or 'myPassword123!' (a common password with a
+    short prefix/suffix). Attackers try these mutations automatically.
     """
-    lowered = unicodedata.normalize("NFC", password).lower()
+    lowered = _normalize_for_detection(password)
     if lowered in COMMON_PASSWORDS:
         return True
     # Undo simple leet substitutions, keep letters only, then drop a
@@ -185,12 +303,26 @@ def _is_common_variant(password: str) -> bool:
     trimmed = re.sub(r"[^a-z]+$", "", lowered)
     trimmed = re.sub(r"\d+$", "", trimmed)
     candidates = {letters, trimmed, re.sub(r"[^a-z]", "", trimmed.translate(_LEET))}
-    return bool(candidates & COMMON_PASSWORDS)
+    if candidates & COMMON_PASSWORDS:
+        return True
+    # A common password with only a few extra characters around it is
+    # still a variant, whichever side the extras are on. Compare both
+    # the alphanumeric form ('123456789!', 'a123456!') and the
+    # leet-decoded letters-only form ('myPassword123!').
+    alnum = re.sub(r"[^a-z0-9]", "", lowered)
+    for candidate in (alnum, letters):
+        for common in COMMON_PASSWORDS:
+            allowed_extra = 4 if len(common) >= 5 else 2
+            if (common in candidate
+                    and len(candidate) - len(common) <= allowed_extra):
+                return True
+    return False
 
 
 def _has_year(password: str) -> bool:
     """True if a year like 1999 or 2024 appears (often a birth year)."""
-    return re.search(r"(?:19|20)\d\d", password) is not None
+    text = _normalize_for_detection(password)
+    return re.search(r"(?:19|20)\d\d", text) is not None
 
 
 def estimate_entropy_bits(password: str, checks: dict[str, bool]) -> float:
@@ -212,9 +344,11 @@ def estimate_entropy_bits(password: str, checks: dict[str, bool]) -> float:
         return 0.0
     block = _repeated_block(password)
     if block:
-        block_len, repeats = block
-        rest = len(chars) - block_len * repeats
-        bits = (block_len + max(rest, 0)) * math.log2(pool) + math.log2(repeats)
+        block_len, repeats, _covered = block
+        # Only one copy of the block (plus any non-repeated characters)
+        # is unpredictable; the extra copies add almost nothing.
+        effective = len(chars) - (repeats - 1) * block_len
+        bits = effective * math.log2(pool) + math.log2(repeats)
     else:
         bits = len(chars) * math.log2(pool)
     # Round half up, matching JavaScript Math.round (Python round() is
@@ -277,20 +411,24 @@ def check_password(password: str) -> Result:
         raise TypeError("password must be a string")
     password = unicodedata.normalize("NFC", password)
     chars = list(password)
-    length = len(chars)
+    # Length counts visible base characters only (see _chars):
+    # spaces, combining marks and invisible characters add no length.
+    length = len(_chars(password))
 
     def is_symbol(char: str) -> bool:
-        # Punctuation/emoji count; spaces and combining marks (like the
-        # vowel signs in Bengali words) do not.
-        return (
-            not char.isspace()
-            and _category(char)[0] not in "LNM"
-        )
+        # Punctuation and symbols/emoji (categories P and S) count, as
+        # do unassigned code points (Cn — a new emoji in an older
+        # Python; see _chars). Spaces, combining marks and
+        # control/format characters (zero-width spaces, BOM, ...) do
+        # not — an invisible character is not a symbol.
+        return _category(char)[0] in "PS" or _category(char) == "Cn"
 
     checks = {
         "has_lowercase": any(_category(c) == "Ll" for c in chars),
         "has_uppercase": any(_category(c) == "Lu" for c in chars),
-        "has_digits": any(_category(c) == "Nd" for c in chars),
+        # Any number character: 0-9, Bengali/Arabic-Indic digits,
+        # fractions, Roman numerals, ...
+        "has_digits": any(_category(c).startswith("N") for c in chars),
         "has_symbols": any(is_symbol(c) for c in chars),
         "has_other_letters": any(
             _category(c).startswith("L") and _category(c) not in ("Ll", "Lu")
@@ -300,20 +438,31 @@ def check_password(password: str) -> Result:
         "length_at_least_12": length >= 12,
         "length_at_least_16": length >= 16,
     }
-    is_common = password.lower() in COMMON_PASSWORDS
+    is_common = _normalize_for_detection(password) in COMMON_PASSWORDS
     is_variant = _is_common_variant(password)
     has_repeat = _has_repeated_chars(password)
-    has_block = _repeated_block(password) is not None
-    has_sequence = _has_sequence(password)
+    block = _repeated_block(password)
+    has_block = block is not None
+    sequence_run = _sequence_run_length(password)
+    has_sequence = sequence_run >= 3
     has_word = _contains_common_word(password)
     has_year = _has_year(password)
-    whitespace_only = length > 0 and password.strip() == ""
+    # Nothing countable was typed: only spaces / invisible characters.
+    invisible_only = len(chars) > 0 and length == 0
+    # A password built by repeating a block only earns length credit
+    # for one copy of the block (plus any non-repeated characters):
+    # pasting a strong block twice does not make it twice as strong.
+    if block:
+        block_len, repeats, _covered = block
+        scoring_length = length - (repeats - 1) * block_len
+    else:
+        scoring_length = length
 
     suggestions: list[str] = []
     score = 0
 
     # --- Length: the single biggest factor -------------------------------
-    score += min(length, 20) * 2
+    score += min(scoring_length, 20) * 2
     if length < 8:
         suggestions.append("Make it at least 8 characters long (12+ is better).")
     elif length < 12:
@@ -348,19 +497,22 @@ def check_password(password: str) -> Result:
             "(like 'Password1!') — attackers try these mutations "
             "automatically. Choose something unrelated."
         )
-    if has_word:
+    if has_word and not is_variant:
+        # A variant is already capped and explained above; do not
+        # double-penalise the same predictable word.
         score -= 15
         suggestions.append(
             "It contains a common dictionary word. Combine several unrelated "
             "words or add random characters."
         )
     if has_block:
-        score -= 20
+        # Three or more copies are a stronger pattern signal than two.
+        score -= 20 if block[1] >= 3 else 10
         suggestions.append(
-            "It is built by repeating the same block — repeating a short "
-            "pattern does not make a password long. Use unrelated characters."
+            "It is built by repeating the same block — repeating a pattern "
+            "does not make a password long. Use unrelated characters."
         )
-    elif has_repeat:
+    if has_repeat:
         score -= 10
         suggestions.append("Avoid repeating the same character (like 'aaa').")
     if has_sequence:
@@ -373,8 +525,11 @@ def check_password(password: str) -> Result:
         suggestions.append(
             "Avoid years and dates — they are easy to guess or find."
         )
-    if whitespace_only:
-        suggestions.append("Spaces alone are not a password — add real characters.")
+    if invisible_only:
+        suggestions.append(
+            "Spaces or invisible characters alone are not a password — "
+            "add real characters."
+        )
 
     # Bonus: no predictable patterns at all (and not tiny) earns 20 points.
     variety_count = sum(checks[k] for k in variety_tips)
@@ -387,20 +542,25 @@ def check_password(password: str) -> Result:
         and not has_block
         and not has_sequence
         and not has_year
-        and not whitespace_only
+        and not invisible_only
     ):
         score += 20
 
-    # Length caps: variety cannot rescue a short password.
-    if length < 8:
+    # Length caps: variety cannot rescue a short password. Repeated
+    # blocks are judged by their effective (scoring) length.
+    if scoring_length < 8:
         score = min(score, 24)
-    elif length < 12:
+    elif scoring_length < 12:
         score = min(score, 64)
-    if whitespace_only:
+    if invisible_only:
         score = min(score, 5)
-    if has_block:
-        # Repeating one block is predictable however long it gets.
+    # A long sequence/keyboard walk covering most of the password
+    # ('Qwertyuiop!123', '!@#$%^&*()_+') is predictable however many
+    # character types it touches.
+    if sequence_run >= 8 and sequence_run * 4 >= length * 3:
         score = min(score, 24)
+    elif sequence_run >= 6 and sequence_run * 2 >= length:
+        score = min(score, 44)
 
     score = max(0, min(100, score))
 
@@ -410,10 +570,32 @@ def check_password(password: str) -> Result:
         )
 
     entropy = estimate_entropy_bits(password, checks)
+    # The pool formula assumes random characters, so it overstates
+    # passwords built from predictable parts. Discount it for each
+    # pattern found, so the crack-time category cannot claim
+    # "centuries" for something like 'Summer2024!' or a keyboard walk.
+    if has_word:
+        entropy -= 20
+    if has_year:
+        entropy -= 10
+    if has_sequence:
+        entropy -= 10
+    if has_repeat:
+        entropy -= 10
+    entropy = max(0.0, entropy)
+    if sequence_run >= 8 and sequence_run * 4 >= length * 3:
+        entropy = min(entropy, 25.0)
+    elif sequence_run >= 6 and sequence_run * 2 >= length:
+        entropy = min(entropy, 35.0)
+    if has_word and has_year and length <= 18:
+        # Dictionary word + year is one of the first shapes attackers try.
+        entropy = min(entropy, 38.0)
     if is_variant:
         # Formula entropy would mislead: attackers try common passwords
         # and their mutations first, so report a low effective entropy.
         entropy = min(entropy, 15.0)
+    # Round half up to one decimal, matching JavaScript Math.round.
+    entropy = math.floor(entropy * 10 + 0.5) / 10
     crack_time = (
         "instantly — attackers try it first (rough estimate)"
         if is_variant

@@ -235,3 +235,141 @@ def test_non_string_input_rejected():
         pass
     else:
         raise AssertionError("expected TypeError")
+
+
+# --- Regression tests from the 2026-12-31 security/scoring audit ----------
+
+def test_numeric_common_password_plus_symbol_is_weak():
+    # These used to escape variant detection because the common
+    # password itself ends in digits: '123456789!' scored Fair.
+    for pw in ["123456!", "12345678!", "123456789!", "111111!",
+               "abc123!", "aa123456!", "654321!", "123456a!",
+               "a123456!", "abc1234"]:
+        result = check_password(pw)
+        assert result.label == "Weak", pw
+        assert "instantly" in result.crack_time, pw
+        assert result.entropy_bits <= 15.0, pw
+
+
+def test_common_password_with_short_prefix_is_weak():
+    # A year or 'my' in front of a common password used to score Good.
+    for pw in ["2024password!", "2024!Password", "myPassword123!",
+               "master2024!x"]:
+        result = check_password(pw)
+        assert result.label == "Weak", pw
+        assert "instantly" in result.crack_time, pw
+
+
+def test_lookalike_common_password_is_weak():
+    # Fullwidth, mathematical, circled and Cyrillic-homoglyph spellings
+    # of 'password' are the same predictable password to an attacker
+    # who tries lookalike mutations.
+    for pw in ["ｐａｓｓｗｏｒｄ123!", "𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡123!",
+               "ⓟⓐⓢⓢⓦⓞⓡⓓ1!", "Pаssword123!"]:
+        result = check_password(pw)
+        assert result.label == "Weak", pw
+        assert "instantly" in result.crack_time, pw
+
+
+def test_doubled_strong_block_is_not_very_strong():
+    # Pasting a strong block twice used to score 100 / ~131 bits.
+    # Repeating it adds no real strength over using it once.
+    result = check_password("Xk9#mQ2$vLXk9#mQ2$vL")
+    assert result.score <= 64
+    assert result.entropy_bits <= 70
+    assert any("repeating the same block" in t for t in result.suggestions)
+
+
+def test_doubled_common_password_is_weak():
+    for pw in ["passwordpassword", "letmeinletmein",
+               "password123password123", "footballfootball"]:
+        assert check_password(pw).label == "Weak", pw
+
+
+def test_repeated_block_behind_prefix_is_weak():
+    result = check_password("!Abc123Abc123Abc123")
+    assert result.label == "Weak"
+    assert any("repeating the same block" in t for t in result.suggestions)
+
+
+def test_keyboard_columns_and_shifted_row_are_walks():
+    # Column walks and the shifted number row used to be missed:
+    # '1qaz2wsx!QAZ' scored Strong, '!@#$%^&*()_+' scored Good.
+    for pw in ["1qaz2wsx!QAZ", "!@#$%^&*()_+", "qazwsxedc", "741852963"]:
+        result = check_password(pw)
+        assert any("keyboard" in t for t in result.suggestions), pw
+        assert result.score <= 24, pw
+
+
+def test_long_keyboard_walk_is_capped():
+    # A walk covering most of the password used to score Good with a
+    # "millions of years" crack time.
+    result = check_password("Qwertyuiop!123")
+    assert result.score <= 44
+    assert result.entropy_bits <= 35
+    assert "millions" not in result.crack_time
+    assert check_password("Asdfghjkl123!@#").score <= 24
+
+
+def test_step_sequence_is_flagged_only_when_long():
+    assert any("keyboard" in t
+               for t in check_password("13579!aB").suggestions)
+    # ...but an ordinary word containing 'ace' is not a sequence.
+    assert not any("keyboard" in t
+                   for t in check_password("place9!xQ2").suggestions)
+
+
+def test_leet_dictionary_word_is_flagged():
+    for pw in ["Summ3r2024!", "T1ger2024!"]:
+        result = check_password(pw)
+        assert any("dictionary word" in t for t in result.suggestions), pw
+        assert result.label == "Fair", pw
+
+
+def test_dictionary_word_plus_year_entropy_is_not_centuries():
+    result = check_password("Summer2024!")
+    assert result.entropy_bits <= 38
+    assert "centuries" not in result.crack_time
+
+
+def test_invisible_characters_do_not_add_length():
+    # Zero-width padding used to turn 'a' into a 16-character Fair
+    # password with ~94 bits of claimed entropy.
+    result = check_password("a" + "\u200b" * 15)
+    assert not result.checks["length_at_least_8"]
+    assert not result.checks["has_symbols"]
+    assert result.label == "Weak"
+    assert result.entropy_bits < 10
+
+
+def test_invisible_only_passwords_are_weak():
+    # BOM, NEL and file-separator characters: Python and JavaScript
+    # disagree about whether these are whitespace, so classification
+    # must not depend on either definition.
+    for pw in ["\ufeff" * 8, "\x85" * 8, "\x1c" * 8, "\x00\x01\x02\x03\x04\x05\x06\x07"]:
+        result = check_password(pw)
+        assert result.score <= 5, repr(pw)
+        assert result.entropy_bits == 0.0, repr(pw)
+        assert not result.checks["has_symbols"], repr(pw)
+
+
+def test_combining_marks_do_not_add_length():
+    result = check_password("a" + "\u0301" * 15)
+    assert not result.checks["length_at_least_8"]
+    assert result.label == "Weak"
+    # A variation selector does not turn 8 emoji into 16 characters.
+    emoji = check_password("\U0001f600\ufe0f" * 8)
+    assert emoji.checks["length_at_least_8"]
+    assert not emoji.checks["length_at_least_12"]
+
+
+def test_other_number_characters_count_as_digits():
+    result = check_password("½¼¾⅓⅔⅛1!aB")
+    assert result.checks["has_digits"]
+
+
+def test_suggestions_never_echo_the_password():
+    marker = "ZqxMarker987"
+    result = check_password(marker + "!<script>alert(1)</script>")
+    assert all(marker not in tip for tip in result.suggestions)
+    assert all("alert" not in tip for tip in result.suggestions)
