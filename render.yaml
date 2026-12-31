@@ -1,0 +1,29 @@
+# Render Blueprint for the static web version.
+# NOTE: the current live service was created in the Render dashboard;
+# these headers only take effect if the service is (re)created/synced
+# from this Blueprint, or the same headers are added in the dashboard
+# (Static Site -> Headers). The page's own CSP meta tag already forbids
+# all connections; X-Frame-Options/CSP frame-ancestors cannot be set
+# from a meta tag, which is why they belong here.
+services:
+  - type: web
+    name: password-strength-checker
+    runtime: static
+    buildCommand: ""
+    staticPublishPath: .
+    headers:
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: Content-Security-Policy
+        value: "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; connect-src 'none'; frame-ancestors 'none'"
+      - path: /*
+        name: Referrer-Policy
+        value: no-referrer
+      - path: /*
+        name: Permissions-Policy
+        value: camera=(), microphone=(), geolocation=()
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff

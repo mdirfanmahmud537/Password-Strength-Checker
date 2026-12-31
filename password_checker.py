@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import getpass
 import math
+import sys
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -165,7 +166,9 @@ def _repeated_block(password: str) -> tuple[int, int, int] | None:
     if n < 6:
         return None
     max_start = min(8, n // 4) if n <= 512 else 0
-    max_block = n // 2 if n <= 512 else n // 3
+    # Cap the block search at 512 so a huge pasted input (100k chars)
+    # cannot make this quadratic and freeze the page/terminal.
+    max_block = n // 2 if n <= 512 else min(n // 3, 512)
     min_covered = max(6, math.ceil(n * 0.6))
     for block_len in range(1, max_block + 1):
         min_repeats = 2 if block_len >= 4 else 3
@@ -295,6 +298,10 @@ def _is_common_variant(password: str) -> bool:
     lowered = _normalize_for_detection(password)
     if lowered in COMMON_PASSWORDS:
         return True
+    # The famous xkcd example passphrase is in every attacker's list,
+    # with or without spaces.
+    if re.sub(r"[^a-z]", "", lowered) == "correcthorsebatterystaple":
+        return True
     # Undo simple leet substitutions, keep letters only, then drop a
     # trailing year/number the way 'password2024' is built.
     decoded = lowered.translate(_LEET)
@@ -323,6 +330,22 @@ def _has_year(password: str) -> bool:
     """True if a year like 1999 or 2024 appears (often a birth year)."""
     text = _normalize_for_detection(password)
     return re.search(r"(?:19|20)\d\d", text) is not None
+
+
+_DATE_RE = re.compile(
+    r"(?:0?[1-9]|[12]\d|3[01])[/.\-](?:0?[1-9]|1[0-2])[/.\-](?:19|20)\d\d"
+    r"|(?:19|20)\d\d[/.\-](?:0?[1-9]|1[0-2])[/.\-](?:0?[1-9]|[12]\d|3[01])"
+    r"|(?:0[1-9]|[12]\d|3[01])(?:0[1-9]|1[0-2])(?:19|20)\d\d"
+    r"|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:19|20)\d\d"
+    r"|(?:19|20)\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])")
+
+
+def _has_date(password: str) -> bool:
+    """True for a full date (31/12/2024, 2024-12-31, 31122024, ...).
+
+    A birth/anniversary date is one of the first shapes attackers try,
+    far more predictable than a bare year."""
+    return _DATE_RE.search(_normalize_for_detection(password)) is not None
 
 
 def estimate_entropy_bits(password: str, checks: dict[str, bool]) -> float:
@@ -447,6 +470,7 @@ def check_password(password: str) -> Result:
     has_sequence = sequence_run >= 3
     has_word = _contains_common_word(password)
     has_year = _has_year(password)
+    has_date = _has_date(password)
     # Nothing countable was typed: only spaces / invisible characters.
     invisible_only = len(chars) > 0 and length == 0
     # A password built by repeating a block only earns length credit
@@ -520,7 +544,13 @@ def check_password(password: str) -> Result:
         suggestions.append(
             "Avoid sequences and keyboard walks like 'abc', '123' or 'qwerty'."
         )
-    if has_year:
+    if has_date:
+        score -= 15
+        suggestions.append(
+            "It contains a full date (like a birth date) — attackers "
+            "try dates early. Avoid dates."
+        )
+    elif has_year:
         score -= 5
         suggestions.append(
             "Avoid years and dates — they are easy to guess or find."
@@ -542,6 +572,7 @@ def check_password(password: str) -> Result:
         and not has_block
         and not has_sequence
         and not has_year
+        and not has_date
         and not invisible_only
     ):
         score += 20
@@ -576,7 +607,9 @@ def check_password(password: str) -> Result:
     # "centuries" for something like 'Summer2024!' or a keyboard walk.
     if has_word:
         entropy -= 20
-    if has_year:
+    if has_date:
+        entropy -= 20
+    elif has_year:
         entropy -= 10
     if has_sequence:
         entropy -= 10
@@ -587,6 +620,16 @@ def check_password(password: str) -> Result:
         entropy = min(entropy, 25.0)
     elif sequence_run >= 6 and sequence_run * 2 >= length:
         entropy = min(entropy, 35.0)
+    if has_date and length <= 18:
+        entropy = min(entropy, 40.0)
+    # A multi-word passphrase is not random characters: each word is
+    # roughly 13 bits (a large dictionary), not length x log2(pool).
+    # Without this, four ordinary words claimed "millions of years".
+    _norm = _normalize_for_detection(password)
+    _words = re.findall(r"[a-z]+", _norm)
+    if " " in _norm and len(_words) >= 3 and length \
+            and sum(len(w) for w in _words) >= 0.8 * length:
+        entropy = min(entropy, len(_words) * 13.0)
     if has_word and has_year and length <= 18:
         # Dictionary word + year is one of the first shapes attackers try.
         entropy = min(entropy, 38.0)
@@ -640,7 +683,13 @@ def print_report(result: Result) -> None:
     print()
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
+    if argv:
+        # Never accept the password as a command-line argument: it would
+        # land in shell history and the process list.
+        print("Usage: python3 password_checker.py  (no arguments; "
+              "you will be prompted with hidden input)", file=sys.stderr)
+        return 2
     print("Password Strength Checker")
     print("Your password stays on this device: it is not stored,")
     print("not logged, and not sent anywhere. Input is hidden.")
@@ -651,12 +700,13 @@ def main() -> None:
         password = getpass.getpass("Enter a password to check: ")
     except (EOFError, KeyboardInterrupt):
         print("\nCancelled. Nothing was checked or stored.")
-        return
+        return 0
     if not password:
         print("No password entered. Nothing to check.")
-        return
+        return 0
     print_report(check_password(password))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(sys.argv[1:]))

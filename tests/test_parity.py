@@ -42,6 +42,10 @@ CASES = [
     "a" + "\u200b" * 15, "\ufeff" * 8, "\x85" * 8, "\x1c" * 8,
     "a" + "\u0301" * 15, "\U0001f600\ufe0f" * 8, "½¼¾⅓⅔⅛1!aB",
     "welcomehome1", "𐐨summer2024!",
+    # 2026-12-31 round-3: full dates, famous/passphrase entropy.
+    "31/12/2024Aa!x", "01011990Aa!x", "2024-12-31Xk9#", "31122024!aB",
+    "correcthorsebatterystaple", "alpha bravo charlie delta",
+    "hello world this is a test",
 ]
 
 NODE_RUNNER = """
@@ -89,10 +93,16 @@ def test_no_network_calls_in_either_version():
                       "localStorage", "sessionStorage", "indexedDB",
                       "document.cookie", "caches."]:
         assert forbidden not in html, forbidden
-    # No external resources at all: the only URL in the page is the
-    # SVG namespace inside the data-URI favicon (never fetched).
+    # No external resources are fetched: the only URLs in the page are
+    # the SVG namespace in the data-URI favicon, the og:url meta, and
+    # footer anchor links (navigation only, never loaded by the page).
     urls = re.findall(r"https?://[^\s\"'<>%]+", html)
-    assert urls == ["http://www.w3.org/2000/svg"], urls
+    assert urls == [
+        "https://password-strength-checker-3m90.onrender.com/",
+        "http://www.w3.org/2000/svg",
+        "https://github.com/mdirfanmahmud537",
+        "https://github.com/mdirfanmahmud537/Password-Strength-Checker",
+    ], urls
     assert "<script src" not in html
     assert "@import" not in html
     assert "url(" not in html
@@ -125,7 +135,7 @@ def test_python_imports_are_stdlib_allowlist_only():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
-    assert imported <= {"__future__", "getpass", "math", "re",
+    assert imported <= {"__future__", "getpass", "math", "re", "sys",
                         "unicodedata", "dataclasses"}, imported
     # And no dependency manifests exist to pull anything in.
     for manifest in ["requirements.txt", "package.json", "Pipfile",

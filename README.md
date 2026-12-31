@@ -88,7 +88,8 @@ The score is out of **100 points**:
 | Repeated block | −10/−20, length credit for one copy only | Built by repeating one block, like `abcabcabc...`, `aaaaaaaa`, or a strong block pasted twice — repeating it adds no real strength. |
 | Repeated characters | −10 | Runs like `aaa` or `111`. |
 | Sequences / keyboard walks | −10; long walks capped | Runs like `abc`, `123`, `qwerty`, column walks like `1qaz2wsx`, or the shifted row `!@#$%`. A walk covering most of the password (e.g. `Qwertyuiop!123`) is capped at Fair, or Weak if it covers nearly all of it. |
-| Year / date | −5 | Contains a year like `2024` — easy to guess or find. |
+| Year | −5 | Contains a year like `2024` — easy to guess or find. |
+| Full date | −15, entropy capped | Contains a date like `31/12/2024`, `2024-12-31` or `31122024` — birth dates are tried early. |
 | Pattern-free bonus | +20 | At least 8 characters (12+, or 8+ with 3+ character types) and none of the predictable patterns above. |
 | Length caps | <8 chars: max 24; <12 chars: max 64 | Variety cannot rescue a short password: `aB1!` is Weak, and 8 characters can be at most Good. Repeated blocks are judged by their effective length. |
 
@@ -110,7 +111,10 @@ categories follow that maths (40 bits ≈ 2 minutes of guessing, 60 bits
 ≈ a few years, 80 bits ≈ millions of years). A password built by
 repeating one block only gets entropy credit for the block itself, and
 common passwords/variants report a low *effective* entropy because
-attackers try them first. The reported entropy is also discounted for
+attackers try them first (including the famous
+`correct horse battery staple` example). A multi-word passphrase gets
+word-based entropy (~13 bits per word), not the random-character
+formula. The reported entropy is also discounted for
 each predictable pattern found (dictionary word, year, sequence or
 keyboard walk, repeated characters) and capped for long keyboard walks
 and dictionary-word-plus-year passwords, so the crack time cannot claim
@@ -152,7 +156,7 @@ slower to attack). Treat it as an educational category, **not a promise**.
 python3 -m pytest tests/ -v
 ```
 
-Tests cover weak/common passwords and their variants, strong passwords,
+56 tests cover weak/common passwords and their variants, strong passwords,
 penalties, label boundaries, entropy, edge cases (empty, spaces-only,
 invisible characters, Unicode, emoji), the privacy rules above
 (no network, no storage, no XSS sinks, no committed secrets, no
@@ -177,6 +181,8 @@ Concepts this project practices:
 - [ ] Password generator using a secure random source (`secrets` module)
 - [ ] Bengali UI option for the web page
 - [ ] Screenshots
+- [ ] Apply the `render.yaml` security headers to the live Render
+      service (Blueprint sync or dashboard Headers — see that file)
 
 ## License
 

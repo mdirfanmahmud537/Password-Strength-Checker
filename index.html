@@ -9,6 +9,12 @@
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="description" content="Beginner-friendly password strength checker. Your password never leaves this device.">
+<meta name="theme-color" content="#0f172a">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Password Strength Checker">
+<meta property="og:description" content="Check a password's strength privately — it never leaves your device.">
+<meta property="og:url" content="https://password-strength-checker-3m90.onrender.com/">
+<meta name="twitter:card" content="summary">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🔐</text></svg>">
 <title>Password Strength Checker</title>
 <!--
@@ -75,6 +81,7 @@
   .checks li::before { content: "✗ "; color: var(--weak); font-weight: 700; }
   .checks li.ok::before { content: "✓ "; color: var(--strong); }
   h2 { font-size: 1rem; margin: 1.25rem 0 .5rem; }
+  footer a { color: var(--accent); }
   footer { color: var(--muted); font-size: .8rem; margin-top: 1.5rem; line-height: 1.5; }
 </style>
 </head>
@@ -89,12 +96,13 @@
 
   <label for="password">Type a password to check</label>
   <div class="input-row">
-    <input type="password" id="password" autocomplete="off"
+    <input type="password" id="password" autocomplete="off" maxlength="1024"
            autocapitalize="none" autocorrect="off" spellcheck="false"
            aria-describedby="meta"
            placeholder="e.g. try a fake one first">
     <button type="button" id="toggle" aria-pressed="false"
             aria-controls="password">Show</button>
+    <button type="button" id="clear">Clear</button>
   </div>
 
   <div class="meter" role="progressbar" id="meter" aria-label="Password strength"
@@ -113,9 +121,13 @@
   <h2>Suggestions</h2>
   <ul id="suggestions"></ul>
 
+  <noscript><p class="privacy">This checker needs JavaScript — everything
+  runs locally in your browser, nothing is sent anywhere.</p></noscript>
   <footer>
     Educational estimate only — not a guarantee. Use a unique password for
-    every account and turn on two-factor authentication (2FA).
+    every account and turn on two-factor authentication (2FA).<br>
+    Built by <a href="https://github.com/mdirfanmahmud537">Md Irfan Mahmud</a> ·
+    <a href="https://github.com/mdirfanmahmud537/Password-Strength-Checker">source on GitHub</a>
   </footer>
 </main>
 
@@ -205,7 +217,9 @@ function repeatedBlock(pw) {
   const n = chars.length;
   if (n < 6) return null;
   const maxStart = n <= 512 ? Math.min(8, Math.floor(n / 4)) : 0;
-  const maxBlock = n <= 512 ? Math.floor(n / 2) : Math.floor(n / 3);
+  /* Cap the block search at 512 so a huge pasted input cannot make
+     this quadratic and freeze the page. */
+  const maxBlock = n <= 512 ? Math.floor(n / 2) : Math.min(Math.floor(n / 3), 512);
   const minCovered = Math.max(6, Math.ceil(n * 0.6));
   for (let blockLen = 1; blockLen <= maxBlock; blockLen++) {
     const minRepeats = blockLen >= 4 ? 2 : 3;
@@ -329,6 +343,8 @@ function isCommonVariant(pw) {
      '123456789!', '2024!Password', 'myPassword123!'. */
   const lowered = normalizeForDetection(pw);
   if (COMMON_PASSWORDS.has(lowered)) return true;
+  /* The famous xkcd example passphrase is in every attacker's list. */
+  if (lowered.replace(/[^a-z]/g, "") === "correcthorsebatterystaple") return true;
   const decoded = [...lowered].map(c => LEET[c] || c).join("");
   const letters = decoded.replace(/[^a-z]/g, "");
   let trimmed = lowered.replace(/[^a-z]+$/, "").replace(/\d+$/, "");
@@ -356,6 +372,13 @@ function isCommonVariant(pw) {
 
 function hasYear(pw) {
   return /(?:19|20)\d\d/.test(normalizeForDetection(pw));
+}
+
+/* A full date (31/12/2024, 2024-12-31, 31122024, ...) — one of the
+   first shapes attackers try, far more predictable than a bare year. */
+const DATE_RE = /(?:0?[1-9]|[12]\d|3[01])[\/.\-](?:0?[1-9]|1[0-2])[\/.\-](?:19|20)\d\d|(?:19|20)\d\d[\/.\-](?:0?[1-9]|1[0-2])[\/.\-](?:0?[1-9]|[12]\d|3[01])|(?:0[1-9]|[12]\d|3[01])(?:0[1-9]|1[0-2])(?:19|20)\d\d|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:19|20)\d\d|(?:19|20)\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])/;
+function hasDate(pw) {
+  return DATE_RE.test(normalizeForDetection(pw));
 }
 
 function estimateEntropyBits(pw, checks) {
@@ -428,6 +451,7 @@ function checkPassword(rawPw) {
   const hasSeq = sequenceRun >= 3;
   const hasWord = containsCommonWord(pw);
   const hasYr = hasYear(pw);
+  const hasDt = hasDate(pw);
   const invisibleOnly = chars.length > 0 && length === 0;
   /* Repeating a block earns length credit for one copy only. */
   const scoringLength = block
@@ -475,7 +499,10 @@ function checkPassword(rawPw) {
     score -= 10;
     suggestions.push("Avoid sequences and keyboard walks like 'abc', '123' or 'qwerty'.");
   }
-  if (hasYr) {
+  if (hasDt) {
+    score -= 15;
+    suggestions.push("It contains a full date (like a birth date) — attackers try dates early. Avoid dates.");
+  } else if (hasYr) {
     score -= 5;
     suggestions.push("Avoid years and dates — they are easy to guess or find.");
   }
@@ -487,7 +514,7 @@ function checkPassword(rawPw) {
     .filter(k => checks[k]).length;
   if (length >= 8 && (length >= 12 || varietyCount >= 3) &&
       !isVariant && !hasWord && !hasRepeat && !hasBlock &&
-      !hasSeq && !hasYr && !invisibleOnly) {
+      !hasSeq && !hasYr && !hasDt && !invisibleOnly) {
     score += 20;
   }
 
@@ -514,7 +541,8 @@ function checkPassword(rawPw) {
      each predictable pattern: crack time must not claim "centuries"
      for 'Summer2024!' or a keyboard walk. */
   if (hasWord) entropy -= 20;
-  if (hasYr) entropy -= 10;
+  if (hasDt) entropy -= 20;
+  else if (hasYr) entropy -= 10;
   if (hasSeq) entropy -= 10;
   if (hasRepeat) entropy -= 10;
   entropy = Math.max(0, entropy);
@@ -522,6 +550,15 @@ function checkPassword(rawPw) {
     entropy = Math.min(entropy, 25);
   } else if (sequenceRun >= 6 && sequenceRun * 2 >= length) {
     entropy = Math.min(entropy, 35);
+  }
+  if (hasDt && length <= 18) entropy = Math.min(entropy, 40);
+  /* A multi-word passphrase is not random characters: each word is
+     roughly 13 bits, not length x log2(pool). */
+  const norm = normalizeForDetection(pw);
+  const words = norm.match(/[a-z]+/g) || [];
+  if (norm.includes(" ") && words.length >= 3 && length &&
+      words.reduce((a, w) => a + w.length, 0) >= 0.8 * length) {
+    entropy = Math.min(entropy, words.length * 13);
   }
   if (hasWord && hasYr && length <= 18) entropy = Math.min(entropy, 38);
   if (isVariant) entropy = Math.min(entropy, 15);
@@ -603,12 +640,29 @@ if (typeof document !== "undefined") {
   }
 
   input.addEventListener("input", render);
+  let hideTimer = null;
+  function setShowing(show) {
+    input.type = show ? "text" : "password";
+    toggle.textContent = show ? "Hide" : "Show";
+    toggle.setAttribute("aria-pressed", String(show));
+    clearTimeout(hideTimer);
+    if (show) {
+      /* Do not leave a real password visible on screen indefinitely. */
+      hideTimer = setTimeout(() => setShowing(false), 15000);
+    }
+  }
   toggle.addEventListener("click", () => {
-    const showing = input.type === "text";
-    input.type = showing ? "password" : "text";
-    toggle.textContent = showing ? "Show" : "Hide";
-    toggle.setAttribute("aria-pressed", String(!showing));
+    setShowing(input.type === "password");
     input.focus();
+  });
+  document.getElementById("clear").addEventListener("click", () => {
+    input.value = "";
+    setShowing(false);
+    render();
+    input.focus();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) setShowing(false);
   });
 }
 

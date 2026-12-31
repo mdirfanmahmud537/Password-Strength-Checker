@@ -373,3 +373,41 @@ def test_suggestions_never_echo_the_password():
     result = check_password(marker + "!<script>alert(1)</script>")
     assert all(marker not in tip for tip in result.suggestions)
     assert all("alert" not in tip for tip in result.suggestions)
+
+
+# ------------------------------------------------ 2026-12-31 round-3
+def test_full_date_penalised_more_than_bare_year():
+    dated = check_password("31/12/2024Aa!x")
+    assert any("full date" in tip for tip in dated.suggestions)
+    assert dated.entropy_bits <= 40
+    compact = check_password("01011990Aa!x")
+    assert any("full date" in tip for tip in compact.suggestions)
+    assert compact.entropy_bits <= 40
+
+
+def test_famous_passphrase_is_a_common_variant():
+    for pw in ("correct horse battery staple", "correcthorsebatterystaple"):
+        result = check_password(pw)
+        assert result.score <= 20 and result.label == "Weak"
+
+
+def test_passphrase_entropy_not_random_character_claim():
+    result = check_password("alpha bravo charlie delta")
+    # 4 words x ~13 bits, not 21 chars x log2(26) = ~99 bits.
+    assert result.entropy_bits <= 52
+
+
+def test_huge_input_does_not_hang():
+    import random
+    import string
+    rng = random.Random(7)
+    pw = "".join(rng.choice(string.ascii_letters + string.digits + "!@#$")
+                 for _ in range(20000))
+    result = check_password(pw)  # must simply complete promptly
+    assert 0 <= result.score <= 100
+
+
+def test_cli_refuses_password_as_argument(capsys):
+    from password_checker import main
+    assert main(["hunter2"]) == 2
+    assert "no arguments" in capsys.readouterr().err
